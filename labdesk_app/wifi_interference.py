@@ -142,16 +142,20 @@ def channel_level(site: ws.Site, pt: tuple, band: str, ch: int, width: int = 20,
     return _db(total)
 
 
+_LN10_10 = F32(0.1 * math.log(10.0))
+_TEN_INV_LN10 = F32(10.0 / math.log(10.0))
+
+
 # ---------------------------------------------------------------------------- whole volumes (numpy)
 def _lin_arr(v: np.ndarray) -> np.ndarray:
-    out = np.power(F32(10.0), v * F32(0.1), dtype=F32)
+    out = np.exp(v * _LN10_10)
     out[v <= NO_DBM] = 0.0
     return out
 
 
 def _db_arr(lin: np.ndarray) -> np.ndarray:
     with np.errstate(divide="ignore"):
-        out = (F32(10.0) * np.log10(lin)).astype(F32)
+        out = (_TEN_INV_LN10 * np.log(lin)).astype(F32)
     out[~(lin > 0.0)] = NO_DBM
     return out
 

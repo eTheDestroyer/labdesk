@@ -574,8 +574,9 @@ def test_field_tables_pack_what_site_rssi_uses():
     n_holes = sum(len(w.holes) for w in s.walls())
     assert tex.dtype == np.float32 and tex.shape == (2 * n_ap + 3 * n_wall + 4 * n_obs + 2 * n_holes, 4)
     ap = s.aps[0]
+    em = s.emitters()[0]
     assert tuple(tex[0]) == pytest.approx((ap.x, ap.y, ap.z, ap.tx_dbm))
-    assert tex[1][0] == pytest.approx(s.path_loss(1.0, ap.band), abs=1e-4)
+    assert tex[1][0] == pytest.approx(s.path_loss(1.0, em.band, ws.emitter_freq_mhz(em)), abs=1e-4)
     assert tex[1][1] == ws.CLUTTER[s.clutter][1]
     w = s.walls()[0]
     assert tuple(tex[2]) == pytest.approx((0.0 if w.axis == "x" else 1.0, w.a, w.b0, w.b1))

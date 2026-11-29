@@ -241,7 +241,9 @@ class SiteView(QWidget):
         super().__init__(parent)
         self.site = site
         self.cam = Camera()
-        self.engine = wf.FieldEngine(site)
+        cpu_q = (os.environ.get("LABDESK_QUALITY", "") or "").strip().lower()
+        cpu_budget = 90_000 if (cpu_q == "low" or (cpu_q == "" and (os.cpu_count() or 4) <= 2)) else wf.VOXEL_BUDGET
+        self.engine = wf.FieldEngine(site, budget=cpu_budget)
         self.selected = -1
         self.selected_wall = -1
         self.show_heat = True
@@ -297,6 +299,13 @@ class SiteView(QWidget):
         self._contours_rev = -1
         self._static_key = None
         self._static_pm: QPixmap | None = None
+        self._wall_cuts_rev = -1
+        self._wall_cuts: list[list[float]] = []
+        self._solids_key = None
+        self._solids_cache: list[tuple] = []
+        self._hover_key = None
+        self._hover_cache = None
+        self._frame_ms = 0.0
         self._hover = None            # (x, y) on the floor under the pointer
         self._hover_z = 0.0           # height of what the pointer is on (a table top, a shelf: > 0)
         self._hover_pos = QPointF()
@@ -322,13 +331,17 @@ class SiteView(QWidget):
             self._walls = s.walls()
             self._rooms = s.rooms()
         self.engine.band = self.band
-        self.engine.volume()
-        self._plane = self.engine.slice()
+        if self.map_kind == "signal":
+            self._plane = self.engine.slice_plane()
+            vals, ramp = None, None
+        else:
+            self.engine.volume()
+            self._plane = self.engine.slice()
+            if self.map_kind == "channel" and self.map_channel is None:
+                ch = wm.channel_choices(s, self.band)
+                self.map_channel = ch[0][0] if ch else ("5", 36)
+            vals, ramp = wm.map_volumes(self.engine, self.map_kind, self.band, self.map_channel)
         mask = wf.indoor_mask(s, self.engine.grid)
-        if self.map_kind == "channel" and self.map_channel is None:
-            ch = wm.channel_choices(s, self.band)
-            self.map_channel = ch[0][0] if ch else ("5", 36)
-        vals, ramp = wm.map_volumes(self.engine, self.map_kind, self.band, self.map_channel)
         if vals is None:
             self._heat_vol, self._heat_plane = None, self._plane
             self.shares = wf.band_shares(self._plane, mask)
@@ -458,6 +471,14 @@ class SiteView(QWidget):
         dt, self._last_tick = min(max(now - self._last_tick, 0.0), 0.25), now
         if self.walking:
             self.advance_walk(dt)
+        # Adapt animation cadence on slower CPUs / integrated GPUs so repaints never starve input events
+        base_ms = WAVE_FRAME_MS if self.air == "waves" or self.walking else FOG_FRAME_MS
+        if self._frame_ms > base_ms * 0.75:
+            want_ms = min(250, max(base_ms, int(self._frame_ms * 1.6)))
+        else:
+            want_ms = base_ms
+        if abs(self._fog_timer.interval() - want_ms) >= 5:
+            self._fog_timer.setInterval(want_ms)
         self.update()
 
     # ---------------------------------------------------------------- the walking phone
@@ -680,8 +701,8 @@ class SiteView(QWidget):
         if self.drift and self.glow > 0.0:
             self._fog_t = self._clock.elapsed() / 1000.0
         key = (self.cam.key(), self._rev, self._geom_rev, T.generation(), self.width(), self.height(), scale,
-               self.show_heat, round(self.glow, 3), self.ramp, self.selected_wall, self.site.slice_z,
-               round(self._fog_t, 3), self.air, self.wave_sources())
+               self._drag is not None, self.show_heat, round(self.glow, 3), self.ramp, self.selected_wall,
+               self.site.slice_z, round(self._fog_t, 3), self.air, self.wave_sources())
         if key == self._gl_key and self._gl_img is not None:
             return self._gl_img
         try:
@@ -714,7 +735,8 @@ class SiteView(QWidget):
                               line=_rgb(INK), selected_wall=self.selected_wall, accent=_rgb(tk.accent_ring),
                               fog_time=self._fog_t, air=self.air,
                               sources=self.wave_sources())
-            img = gl.render(self.width(), self.height(), fr.eye, self.cam.target, self.cam.fov, opts, scale)
+            img = gl.render(self.width(), self.height(), fr.eye, self.cam.target, self.cam.fov, opts, scale,
+                            interactive=(self._drag is not None))
         except Exception as e:  # noqa: BLE001
             self._drop_gl(f"{type(e).__name__}: {e}")
             return None
@@ -737,6 +759,7 @@ class SiteView(QWidget):
         return Frame(self.cam, max(1, self.width()), max(1, self.height()))
 
     def paintEvent(self, _ev):
+        t0_ms = self._clock.elapsed()
         tk = T.tokens()
         fr = self._frame()
         p = QPainter(self)
@@ -778,6 +801,8 @@ class SiteView(QWidget):
         self._paint_phone_screen(p, tk)
         self._paint_hud(p, tk)
         p.end()
+        dt_ms = float(max(0, self._clock.elapsed() - t0_ms))
+        self._frame_ms = dt_ms if self._frame_ms <= 0.0 else 0.7 * self._frame_ms + 0.3 * dt_ms
 
     def _outer_walls(self) -> list[tuple]:
         """(inward normal, a point on the wall, floor corner a, floor corner b)"""
@@ -929,14 +954,28 @@ class SiteView(QWidget):
     def _wall_pt(self, wall: ws.Wall, run: float, z: float) -> tuple:
         return (wall.a, run, z) if wall.axis == "x" else (run, wall.a, z)
 
+    def _wall_cuts_list(self) -> list[list[float]]:
+        """Precomputed perpendicular wall intersections, cached per geometry revision."""
+        if self._wall_cuts_rev != self._geom_rev:
+            xs = [w.a for w in self._walls if w.axis == "x"]
+            ys = [w.a for w in self._walls if w.axis == "y"]
+            cuts_all = []
+            for wall in self._walls:
+                perp = ys if wall.axis == "x" else xs
+                cuts = sorted({wall.b0, wall.b1} | {a for a in perp if wall.b0 < a < wall.b1})
+                cuts_all.append(cuts)
+            self._wall_cuts = cuts_all
+            self._wall_cuts_rev = self._geom_rev
+        return self._wall_cuts
+
     def _wall_items(self, fr: Frame, tk) -> list[tuple]:
-        """Software renderer: (depth, draw callable) for every partition panel and door leaf."""
+        """Software renderer: (depth, poly, fill, pen) for every partition panel and door leaf."""
         s = self.site
         h = s.height
         items = []
+        all_cuts = self._wall_cuts_list()
         for wi, wall in enumerate(self._walls):
-            cuts = sorted({wall.b0, wall.b1} | {o.a for o in self._walls
-                                                if o.axis != wall.axis and wall.b0 < o.a < wall.b1})
+            cuts = all_cuts[wi]
             fill = T.alpha(tk.N(9), 0.30 + 0.40 * min(1.0, wall.loss[1] / 26.0))
             sel = wi == self.selected_wall
             pen = QPen(tk.accent_ring if sel else T.alpha(tk.N(12), 0.55), 2.0 if sel else 1.0)
@@ -952,8 +991,7 @@ class SiteView(QWidget):
                 if poly is None:
                     continue
                 mid = self._wall_pt(wall, (s0 + s1) / 2, h / 2)
-                items.append((fr.depth(mid), lambda p, poly=poly, fill=fill, pen=pen: self._draw_poly(
-                    p, poly, fill, pen)))
+                items.append((fr.depth(mid), poly, fill, pen))
             if wall.door is not None:
                 dw = wall.d1 - wall.d0
                 if wall.door.open:                    # the leaf stands open at 90 degrees, hinged at d0
@@ -974,8 +1012,7 @@ class SiteView(QWidget):
                 poly = fr.poly(world)
                 if poly is not None:
                     cen = tuple(sum(pt[i] for pt in world) / 4 for i in range(3))
-                    items.append((fr.depth(cen) - 0.01, lambda p, poly=poly, fill=fill_d, pen=pen_d:
-                                  self._draw_poly(p, poly, fill, pen)))
+                    items.append((fr.depth(cen) - 0.01, poly, fill_d, pen_d))
         return items
 
     def hidden_obstacles(self) -> frozenset:
@@ -993,6 +1030,7 @@ class SiteView(QWidget):
         """Software renderer: the visible faces of every obstacle box, shaded by which way they face."""
         items = []
         base = QColor(OBSTACLE_COLOR).lighter(125)
+        shades = {100: base.darker(100), 118: base.darker(118), 135: base.darker(135)}
         pen = QPen(QColor(INK), 1.0)
         hidden = self.hidden_obstacles()
         for i_, o in enumerate(self.site.obstacles):
@@ -1010,9 +1048,17 @@ class SiteView(QWidget):
                     continue
                 poly = fr.poly(world)
                 if poly is not None:
-                    items.append((fr.depth(cen), lambda p, poly=poly, fill=base.darker(dark):
-                                  self._draw_poly(p, poly, fill, pen)))
+                    items.append((fr.depth(cen), poly, shades[dark], pen))
         return items
+
+    def _cached_solids(self, fr: Frame, tk) -> list[tuple]:
+        """Projected wall/door/obstacle polygons cached while the camera and room stand still."""
+        key = (self.cam.key(), self._geom_rev, self.selected_wall, T.generation(), self.width(), self.height(),
+               self.hidden_obstacles())
+        if key != self._solids_key:
+            self._solids_key = key
+            self._solids_cache = self._wall_items(fr, tk) + self._obstacle_items(fr, tk)
+        return self._solids_cache
 
     @staticmethod
     def _draw_poly(p: QPainter, poly: QPolygonF, fill: QColor, pen: QPen) -> None:
@@ -1108,12 +1154,20 @@ class SiteView(QWidget):
     def _paint_sorted(self, p: QPainter, fr: Frame, tk, solids: bool) -> None:
         """Access points, and for the software renderer (``solids``) also walls, doors and obstacles, far to
         near."""
-        items = self._wall_items(fr, tk) + self._obstacle_items(fr, tk) if solids else []
+        items: list[tuple] = []
+        if solids:
+            for d, poly, fill, pen in self._cached_solids(fr, tk):
+                items.append((d, 0, poly, fill, pen))
         for i, ap in enumerate(self.site.aps):
-            items.append((fr.depth((ap.x, ap.y, ap.z)), lambda p, i=i: self._draw_ap(p, fr, tk, i)))
+            items.append((fr.depth((ap.x, ap.y, ap.z)), 1, i, None, None))
         items.sort(key=lambda it: -it[0])
-        for _d, draw in items:
-            draw(p)
+        for _d, kind, a, b, c in items:
+            if kind == 0:
+                p.setPen(c)
+                p.setBrush(b)
+                p.drawPolygon(a)
+            else:
+                self._draw_ap(p, fr, tk, a)
 
     def _paint_front_edges(self, p: QPainter, fr: Frame, tk) -> None:
         """Software renderer: the walls between the eye and the room are see-through outlines."""
@@ -1132,12 +1186,12 @@ class SiteView(QWidget):
         ph = self.phone()
         if ph is None:
             return
-        _v, ap = self.site.best(ph, self._walls, self.band)
+        rd = self.phone_reading(ph)
+        ap = rd.serving
         if ap is None:
             return
         key = (ap, round(ph[0], 2), round(ph[1], 2), ph[2], self._rev)
         if key != self._flow_key:
-            rd = wi.reading(self.site, ph, ap.band, self._walls)
             self._flow_key, self._flow = key, wa.Flow(self.site, ap, ph, self._walls, rd.interference)
         p.setPen(Qt.NoPen)
         for pk in self._flow.packets(now):
@@ -1501,12 +1555,38 @@ class SiteView(QWidget):
         s = self.site
         x, y = self._hover
         pt = (x, y, s.slice_z)
-        if self.map_kind in ("sinr", "sharing"):
-            rd = wi.best_reading(s, pt, self.band, self._walls)       # the band a phone would pick here
-            v, ap = rd.signal, rd.serving
-        else:
-            v, ap = s.best(pt, self._walls, self.band)
-            rd = wi.reading(s, pt, ap.band, self._walls) if ap is not None else None
+        hkey = (round(x, 2), round(y, 2), s.slice_z, self._rev, self.band, self.map_kind, self.map_channel)
+        if hkey != self._hover_key or self._hover_cache is None:
+            if self.map_kind in ("sinr", "sharing"):
+                rd = wi.best_reading(s, pt, self.band, self._walls)       # the band a phone would pick here
+                v, ap = rd.signal, rd.serving
+            else:
+                v, ap = s.best(pt, self._walls, self.band)
+                rd = wi.reading(s, pt, ap.band, self._walls) if ap is not None else None
+            crossings = ()
+            if ap is not None:
+                freq = ws.emitter_freq_mhz(ap) if s.physics == "full" else ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])
+                crossings = tuple(s.crossings((ap.x, ap.y, ap.z), pt, ap.band, self._walls, freq))
+            if ap is None:
+                text = "No access point is transmitting" + (f" on {ws.BAND_TITLES[self.band]}" if self.band else "")
+            else:
+                dist = math.dist((ap.x, ap.y, ap.z), pt)
+                text = (f"{fmt_dbm(v)} · {ws.band_title(v)} · from {ap.name}, {dist:.1f} m · "
+                        f"{ws.BAND_TITLES[ap.band]} ch {ap.channel}")
+            lines = [text]
+            lk = wl.link(s, v, ap, rd.interference if rd is not None else None, len(rd.sharing) if rd is not None else 0)
+            if lk is not None:
+                lines.append(self.link_text(lk))
+            if rd is not None and rd.serving is not None and len(rd.heard) > 1:
+                lines.append(f"SINR {rd.sinr:.0f} dB ({wm.SINR.class_name(rd.sinr)}) · {rd.sharing_text()}")
+            if self.map_kind == "channel" and self.map_channel:
+                b, ch = self.map_channel
+                lvl = wi.channel_level(s, pt, b, ch, 20, self._walls)
+                lines.append(f"{ws.BAND_TITLES[b]} channel {ch} here: "
+                             + ("silent" if lvl <= ws.NO_SIGNAL else f"{fmt_dbm(lvl)} · {wm.CHANNEL.class_name(lvl)}"))
+            self._hover_key = hkey
+            self._hover_cache = (ap, crossings, lines)
+        ap, crossings, lines = self._hover_cache
         floor_pt, at = fr.proj((x, y, 0.0)), fr.proj(pt)
         if at is None or floor_pt is None:
             return
@@ -1518,8 +1598,7 @@ class SiteView(QWidget):
             if src is not None:
                 p.setPen(QPen(ink, 1.3, Qt.DashLine))
                 p.drawLine(src, at)
-            freq = ws.emitter_freq_mhz(ap) if s.physics == "full" else ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])
-            for cpt, loss, what in s.crossings((ap.x, ap.y, ap.z), pt, ap.band, self._walls, freq):
+            for cpt, loss, what in crossings:
                 sp = fr.proj(cpt)
                 if sp is None:
                     continue
@@ -1531,23 +1610,6 @@ class SiteView(QWidget):
         p.setPen(QPen(tk.card, 1.5))
         p.setBrush(tk.ink)
         p.drawEllipse(at, 3.5, 3.5)
-        if ap is None:
-            text = "No access point is transmitting" + (f" on {ws.BAND_TITLES[self.band]}" if self.band else "")
-        else:
-            dist = math.dist((ap.x, ap.y, ap.z), pt)
-            text = (f"{fmt_dbm(v)} · {ws.band_title(v)} · from {ap.name}, {dist:.1f} m · "
-                    f"{ws.BAND_TITLES[ap.band]} ch {ap.channel}")
-        lines = [text]
-        lk = wl.link(s, v, ap, rd.interference if rd is not None else None, len(rd.sharing) if rd is not None else 0)
-        if lk is not None:
-            lines.append(self.link_text(lk))
-        if rd is not None and rd.serving is not None and len(rd.heard) > 1:
-            lines.append(f"SINR {rd.sinr:.0f} dB ({wm.SINR.class_name(rd.sinr)}) · {rd.sharing_text()}")
-        if self.map_kind == "channel" and self.map_channel:
-            b, ch = self.map_channel
-            lvl = wi.channel_level(s, pt, b, ch, 20, self._walls)
-            lines.append(f"{ws.BAND_TITLES[b]} channel {ch} here: "
-                         + ("silent" if lvl <= ws.NO_SIGNAL else f"{fmt_dbm(lvl)} · {wm.CHANNEL.class_name(lvl)}"))
         cy = ws.clamp(self._hover_pos.y() + 22, 16, self.height() - 20 - 21 * len(lines))
         for k, line in enumerate(lines):
             first = k == 0

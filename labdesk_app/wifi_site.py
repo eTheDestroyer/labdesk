@@ -1033,8 +1033,16 @@ class Site:
                            f"{limit:g} dBm. {LEGAL_NOTE[e.band]}.")
         return out
 
+    def _rooms_key(self) -> tuple:
+        return (self.width, self.depth,
+                tuple((p.axis, p.at_pct, p.start_pct, p.end_pct) for p in self.partitions))
+
     def rooms(self) -> list[Room]:
         """The enclosed parts of the box, largest first.  A door does not join two rooms."""
+        key = self._rooms_key()
+        cached = getattr(self, "_rooms_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         walls = self.walls()
         xs = sorted({0.0, self.width} | {w.a for w in walls if w.axis == "x"}
                     | {b for w in walls if w.axis == "y" for b in (w.b0, w.b1)})
@@ -1051,9 +1059,19 @@ class Site:
                 i = parent[i]
             return i
 
+        # Bucket walls by (axis, position) so edge checks are O(1) instead of O(W)
+        by_line: dict[tuple[str, int], list[tuple[float, float]]] = {}
+        for w in walls:
+            by_line.setdefault((w.axis, round(w.a * 1e6)), []).append((w.b0, w.b1))
+
         def blocked(axis: str, a: float, lo: float, hi: float) -> bool:
-            return any(w.axis == axis and abs(w.a - a) < 1e-9 and w.b0 <= lo + 1e-9 and w.b1 >= hi - 1e-9
-                       for w in walls)
+            segs = by_line.get((axis, round(a * 1e6)))
+            if not segs:
+                return False
+            for b0, b1 in segs:
+                if b0 <= lo + 1e-9 and b1 >= hi - 1e-9:
+                    return True
+            return False
 
         for i in range(nx):
             for j in range(ny):
@@ -1071,16 +1089,31 @@ class Site:
             area = sum((r[2] - r[0]) * (r[3] - r[1]) for r in rects)
             rooms.append(Room(tuple(rects), area, 100.0 * area / total))
         rooms.sort(key=lambda r: (-r.area_m2, r.rects[0]))
+        self._rooms_cache = (key, rooms)
         return rooms
 
     def named_rooms(self) -> list[tuple[Room, RoomLabel | None]]:
         """Every derived room with the first label whose point lies in it (None: unnamed)."""
-        return [(r, next((lb for lb in self.labels if r.contains(lb.x, lb.y)), None)) for r in self.rooms()]
+        key = (self._rooms_key(),
+               tuple((lb.name, lb.name_he, lb.role, lb.x, lb.y, lb.ceiling_m) for lb in self.labels))
+        cached = getattr(self, "_named_rooms_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        out = [(r, next((lb for lb in self.labels if r.contains(lb.x, lb.y)), None)) for r in self.rooms()]
+        self._named_rooms_cache = (key, out)
+        return out
 
     def outside_rects(self) -> list[tuple]:
         """Floor rectangles of the rooms labelled 'outside' (yard, street, balcony strip): not counted as the
         customer's floor in the shares."""
-        return [rect for r, lb in self.named_rooms() if lb is not None and lb.role == "outside" for rect in r.rects]
+        key = (self._rooms_key(),
+               tuple((lb.role, lb.x, lb.y) for lb in self.labels if lb.role == "outside"))
+        cached = getattr(self, "_outside_rects_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        out = [rect for r, lb in self.named_rooms() if lb is not None and lb.role == "outside" for rect in r.rects]
+        self._outside_rects_cache = (key, out)
+        return out
 
     def ceiling_at(self, x: float, y: float) -> float:
         """The ceiling height over (x, y): the label of that room says, else the box height."""

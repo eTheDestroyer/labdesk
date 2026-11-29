@@ -11,7 +11,6 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import config, plat
-from .ui.main_window import MainWindow
 
 
 def _windowed_exe_streams() -> None:
@@ -30,7 +29,7 @@ def _windowed_exe_streams() -> None:
         sys.stderr = log
 
 
-def _smoke_exit(app: QApplication, win: MainWindow) -> None:
+def _smoke_exit(app: QApplication, win) -> None:
     """CI smoke test: LABDESK_SMOKE_EXIT_MS=<ms> quits after that long and writes 'ok <title>' to
     LABDESK_SMOKE_FILE (proves the frozen exe imports everything and builds the main window)."""
     ms = os.environ.get("LABDESK_SMOKE_EXIT_MS")
@@ -87,6 +86,7 @@ def main(argv=None) -> int:
         dlg.exec()
         config.reload_cml_host()
 
+    from .ui.main_window import MainWindow
     win = MainWindow()
     win.show()
     _smoke_exit(app, win)

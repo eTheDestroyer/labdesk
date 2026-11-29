@@ -75,6 +75,22 @@ GEO_ROW = 1024                      # texels per row of the packed radio model
 NO_FIELD_DBM = -140.0               # what "no signal" is stored as (anything this low is "no service")
 SOFTWARE_MARKERS = ("llvmpipe", "softpipe", "swiftshader", "gdi generic", "software", "swrast",
                     "basic render driver")
+LOW_GPU_MARKERS = ("intel", "hd graphics", "uhd graphics", "iris", "vega", "radeon graphics",
+                   "radeon(tm) graphics", "mali", "adreno", "virgl", "vmware", "svga", "virtualbox",
+                   "parallels", "geforce gt ", "geforce 9", "geforce 8", "geforce mx", "quadro k",
+                   "quadro nvs", "quadro p400", "quadro p600")
+
+
+def gpu_tier(renderer_text: str, max_3d: int = 2048, env=None) -> str:
+    """Classify the OpenGL renderer as 'low', 'medium' or 'high' so older / integrated GPUs stay smooth
+    without hitting driver timeouts.  Override with LABDESK_QUALITY=low|medium|high."""
+    forced = ((os.environ if env is None else env).get("LABDESK_QUALITY", "") or "").strip().lower()
+    if forced in ("low", "medium", "high"):
+        return forced
+    low = (renderer_text or "").lower()
+    if max_3d < 2048 or is_software_renderer(low) or any(m in low for m in LOW_GPU_MARKERS):
+        return "low"
+    return "high"
 
 GL_FLOAT, GL_TRIANGLES, GL_TEXTURE_2D, GL_TEXTURE0 = 0x1406, 0x0004, 0x0DE1, 0x84C0
 GL_DEPTH_TEST, GL_BLEND, GL_CULL_FACE = 0x0B71, 0x0BE2, 0x0B44
@@ -535,7 +551,7 @@ uniform vec3 cBg; uniform vec3 cFloor; uniform vec3 cWall; uniform vec3 cObstacl
 uniform vec3 cLine; uniform vec3 cAccent; uniform vec3 camPos;
 uniform float sliceZ; uniform float heat; uniform float lo; uniform float hi; uniform float px;
 uniform int nContour; uniform float contour[%(contours)d]; uniform float selWall; uniform float gridStep;
-uniform float shadowRange;
+uniform float shadowRange; uniform int shadowRadius;
 uniform float waveOn; uniform int nSrc; uniform vec3 src[%(max_src)d]; uniform float phase; uniform float spacing;
 uniform vec3 palette[%(palette)d];
 
@@ -570,10 +586,12 @@ float fieldAt(vec2 st){
 float shadow(vec3 p, float ndl){
   vec3 q = (lightVP * vec4(p, 1.0)).xyz * 0.5 + 0.5;
   if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0) return 1.0;
-  float bias = mix(0.16, 0.04, ndl) / shadowRange, lit = 0.0, tx = 1.6 / %(shadow)d.0;
-  for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++)
+  float bias = mix(0.16, 0.04, ndl) / shadowRange, lit = 0.0, tx = 1.6 / float(max(1, textureSize(shadowMap, 0).x));
+  int rad = shadowRadius;
+  for (int i = -rad; i <= rad; i++) for (int j = -rad; j <= rad; j++)
     lit += q.z - bias <= texture(shadowMap, q.xy + vec2(i, j) * tx).r ? 1.0 : 0.0;
-  return lit / 25.0;
+  float side = float(2 * rad + 1);
+  return lit / (side * side);
 }
 float gridLine(vec2 p, float every, float halfw){
   vec2 q = p / every, fw = max(fwidth(q), 1e-6), d = abs(fract(q - 0.5) - 0.5) / fw;
@@ -642,7 +660,7 @@ void main(){
   }
   frag = vec4(c, 1.0);
 }
-""" % {"contours": MAX_CONTOURS, "shadow": SHADOW_PX, "wall": WALL_T, "max_src": MAX_WAVE_SOURCES,
+""" % {"contours": MAX_CONTOURS, "wall": WALL_T, "max_src": MAX_WAVE_SOURCES,
        "palette": len(FURNITURE_RGB)}
 
 FULL_VS = """#version 330 core
@@ -814,7 +832,7 @@ uniform sampler3D field; uniform sampler2D ramp; uniform sampler2D distTex;
 uniform vec3 size; uniform vec3 eye; uniform vec3 camF; uniform vec3 camR; uniform vec3 camU;
 uniform vec2 centre; uniform float focal; uniform float lo; uniform float hi; uniform float strength;
 uniform float stepLen; uniform vec3 fadeLo; uniform vec3 fadeHi; uniform float tune[10]; uniform int div;
-uniform float dark; uniform float clearDist;
+uniform float dark; uniform float clearDist; uniform float maxSteps;
 uniform sampler3D noiseTex; uniform float time; uniform float detail; uniform float cap;
 float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 // billows: two octaves of a tiling noise, drifting slowly; 0..1, about 0.5 on average
@@ -832,7 +850,7 @@ void main(){
   tmax = min(tmax, texelFetch(distTex, min(full, textureSize(distTex, 0) - 1), 0).r);
   float len = tmax - tmin;
   if (len <= 0.0) { frag = vec4(0.0); return; }
-  float n = clamp(ceil(len / stepLen), 1.0, %(steps)d.0), dt = len / n, jit = ign(gl_FragCoord.xy);
+  float n = clamp(ceil(len / stepLen), 1.0, maxSteps), dt = len / n, jit = ign(gl_FragCoord.xy);
   float white0 = mix(tune[7], tune[4], dark), white1 = mix(tune[8], tune[5], dark), gain = mix(tune[9], tune[6], dark);
   vec3 acc = vec3(0.0); float trans = 1.0;
   for (int i = 0; i < int(n); i++) {
@@ -860,7 +878,7 @@ void main(){
   }
   frag = vec4(acc, 1.0 - trans) * cap;
 }
-""" % {"steps": GLOW_STEPS, "big": FOG_SCALE[0], "small": FOG_SCALE[1]}
+""" % {"big": FOG_SCALE[0], "small": FOG_SCALE[1]}
 
 # Waves: the access points send out shells (spheres) that grow at a steady pace in every direction.  Each ray
 # finds where it meets the shells exactly (no marching, so the shells stay sharp); a shell takes the colour of
@@ -988,6 +1006,14 @@ class SceneRenderer:
         self._geom = None
         self._mesh_key = None
         self._counts = (0, 0, 0, 0)
+        self.quality_tier = "high"
+        self._shadow_px = SHADOW_PX
+        self._shadow_radius = 2
+        self._glow_steps = GLOW_STEPS
+        self._glow_div_min = 1
+        self._default_budget = GPU_VOXEL_BUDGET
+        self._allow_ss = True
+        self._max_samples = 4
 
     # ------------------------------------------------------------------ life cycle
     @classmethod
@@ -1041,6 +1067,22 @@ class SceneRenderer:
             self._max_3d = int(fn.glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE) or 256)
         except Exception:                                 # the binding returns nothing useful: the 3.3 minimum
             self._max_3d = 256
+        self.quality_tier = gpu_tier(self.renderer_name, self._max_3d)
+        if self.quality_tier == "low":
+            self._shadow_px, self._shadow_radius = 1024, 1
+            self._glow_steps, self._glow_div_min = 96, 2
+            self._default_budget = 600_000
+            self._allow_ss, self._max_samples = False, 2
+        elif self.quality_tier == "medium":
+            self._shadow_px, self._shadow_radius = 1024, 1
+            self._glow_steps, self._glow_div_min = 128, 1
+            self._default_budget = 1_500_000
+            self._allow_ss, self._max_samples = False, 2
+        else:
+            self._shadow_px, self._shadow_radius = SHADOW_PX, 2
+            self._glow_steps, self._glow_div_min = GLOW_STEPS, 1
+            self._default_budget = GPU_VOXEL_BUDGET
+            self._allow_ss, self._max_samples = True, 4
         self._vao_full = QOpenGLVertexArrayObject()
         self._vao = QOpenGLVertexArrayObject()
         if not (self._vao_full.create() and self._vao.create()):
@@ -1132,18 +1174,23 @@ class SceneRenderer:
             self.last_error = f"field not usable: {type(e).__name__}: {e}"
             return False
 
-    def compute_field(self, site, budget: int = GPU_VOXEL_BUDGET, band: str | None = None) -> bool:
+    def compute_field(self, site, budget: int | None = None, band: str | None = None) -> bool:
         """Work out the signal of ``site`` on the graphics card, straight into the field texture, on a grid
-        about twenty times finer than the CPU's (``field_grid``).  The numbers are those of ``Site.rssi``.
+        sized for this GPU tier and site complexity (``field_grid``).  The numbers are those of ``Site.rssi``.
         Returns False (and keeps the previous field) when it cannot; the caller then hands over a volume
         computed on the CPU with ``set_field``."""
         t0 = time.perf_counter()
         try:
             if not self._current():
                 return False
+            texels, n_ap, n_wall, n_obs = field_tables(site, band)
+            if budget is None:
+                budget = self._default_budget
+                work = max(1, n_ap) * max(1, n_wall)
+                if work > 600:
+                    budget = max(250_000, int(budget * min(1.0, (600.0 / work) ** 0.7)))
             nx, ny, nz = field_grid(site.width, site.depth, site.height, budget,
                                     min(MAX_FIELD_SIDE, max(16, self._max_3d)))
-            texels, n_ap, n_wall, n_obs = field_tables(site, band)
             self._upload_geo(texels)
             self._alloc_field(nx, ny, nz)
             fn, xfn = self._fn, self._xfn
@@ -1293,7 +1340,7 @@ class SceneRenderer:
         self._ramp_tex = tex
 
     # ------------------------------------------------------------------ one frame
-    def render(self, width, height, eye, target, fov_y, opts, scale=1.0) -> QImage:
+    def render(self, width, height, eye, target, fov_y, opts, scale=1.0, interactive: bool = False) -> QImage:
         """The scene seen from ``eye`` looking at ``target`` (metres, z up) as a QImage of ``width`` x
         ``height`` logical pixels, ``scale`` device pixels each.  Never raises: on any failure the picture
         is the plain background and ``last_error`` says why."""
@@ -1306,7 +1353,7 @@ class SceneRenderer:
             prev_surface = prev.surface() if prev is not None and prev is not self._ctx else None
             try:
                 if self._current():
-                    img = self._draw(size, eye, target, float(fov_y), opts)
+                    img = self._draw(size, eye, target, float(fov_y), opts, interactive)
             except Exception as e:
                 self.last_error = f"{type(e).__name__}: {e}"
             if prev_surface is not None:                  # leave another context the way we found it
@@ -1409,13 +1456,14 @@ class SceneRenderer:
             self._counts = (n_ground, n_floor, n_solid, len(data) // STRIDE)
         self._mesh_key = key
 
-    def _draw(self, frame: tuple, eye, target, fov_y: float, o: RenderOpts) -> QImage | None:
+    def _draw(self, frame: tuple, eye, target, fov_y: float, o: RenderOpts, interactive: bool = False) -> QImage | None:
         w, h, out_w, out_h, scale = frame
-        # at one device pixel per logical pixel the frame is drawn twice as large and averaged down: that is
-        # what smooths the edges of the glow, which multisampling alone cannot reach
-        ss = 2 if scale < 1.5 and out_w * out_h <= SUPERSAMPLE_PX else 1
+        # at one device pixel per logical pixel on high-tier GPUs when resting, draw twice as large and average
+        # down to smooth volumetric edges; skip supersampling while orbiting/dragging or on integrated/older GPUs
+        ss = 2 if (self._allow_ss and not interactive and scale < 1.5 and out_w * out_h <= SUPERSAMPLE_PX) else 1
         fw, fh = out_w * ss, out_h * ss
-        samples = 4 if fw * fh <= 4_200_000 else 2        # by size only: dragging and resting share the buffers
+        max_s = 2 if interactive else self._max_samples
+        samples = min(max_s, 4 if fw * fh <= 4_200_000 else 2)
         eye, target = [float(v) for v in eye][:3], [float(v) for v in target][:3]
         if len(eye) != 3 or len(target) != 3 or not all(math.isfinite(v) for v in (*eye, *target, fov_y)):
             raise ValueError("camera is not finite")
@@ -1461,9 +1509,10 @@ class SceneRenderer:
         # 1 shadow map, 2 eye distance of the solids
         p = self._progs["depth"]
         p.bind()
-        shadow = self._fbo("shadow", SHADOW_PX, SHADOW_PX, GL_R32F, depth=True)
+        spx = self._shadow_px
+        shadow = self._fbo("shadow", spx, spx, GL_R32F, depth=True)
         shadow.bind()
-        fn.glViewport(0, 0, SHADOW_PX, SHADOW_PX)
+        fn.glViewport(0, 0, spx, spx)
         fn.glClearColor(1.0, 1.0, 1.0, 1.0)
         fn.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         p.setUniformValue("vp", lvp)
@@ -1507,6 +1556,7 @@ class SceneRenderer:
             p.setUniformValue("lightVP", lvp)
             p.setUniformValue("lightDir", QVector3D(*light))
             p.setUniformValue1f("shadowRange", 2 * rad + 1.0)
+            p.setUniformValue1i("shadowRadius", 1 if interactive else self._shadow_radius)
             p.setUniformValue("size", QVector3D(*size))
             p.setUniformValue("res", QVector3D(*self._field_shape))
             dflt = RenderOpts()
@@ -1542,7 +1592,8 @@ class SceneRenderer:
 
         # 4 the glow in the air
         if do_glow:
-            div = max(1, round(fw / w))                              # about one ray per logical pixel
+            div_min = max(self._glow_div_min, 2 if interactive else 1)
+            div = max(div_min, round(fw / w))                         # about one ray per logical pixel (or half on low tier)
             gw, gh = (fw + div - 1) // div, (fh + div - 1) // div
             haze = self._fbo("glow", gw, gh, GL_RGBA16F)
             haze.bind()
@@ -1573,6 +1624,7 @@ class SceneRenderer:
             if waves:
                 self._wave_uniforms(p, o, glow, size)
             else:
+                p.setUniformValue1f("maxSteps", float(min(self._glow_steps, 96 if interactive else self._glow_steps)))
                 self._fog_uniforms(p, o, glow, size, eye, f, r, u, w, h, fov_y, cut)
             fn.glDrawArrays(GL_TRIANGLES, 0, 3)
 
