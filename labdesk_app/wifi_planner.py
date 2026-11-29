@@ -160,26 +160,42 @@ def _spot_ok(site: ws.Site, x: float, y: float, z: float, outside, walls, clear:
 
 
 def candidates(site: ws.Site, z: float) -> list[tuple[float, float]]:
-    """Ceiling spots an access point may take: every room's rectangles, doorway-aligned spots, and an indoor grid."""
+    """Ceiling spots an access point may take: every room's label point, doorway-aligned spots,
+    room rectangle centres, and a well-spaced indoor grid (deduplicated so huge sites stay fast)."""
     outside = site.outside_rects()
     walls = site.walls()
     indoor = max(1.0, site.width * site.depth - sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in outside))
     step = max(0.45, math.sqrt(indoor / CANDIDATES))
+    min_sep = max(0.35, step * 0.45)
+    min_sep2 = min_sep * min_sep
 
     def ok(x: float, y: float) -> bool:
         return _spot_ok(site, x, y, z, outside, walls, WALL_CLEAR_M)
 
-    out = []
-    # 1. Every derived room's label point and rectangle centres (covers small rooms and L-shaped corridors)
-    for room, _lb in site.named_rooms():
+    out: list[tuple[float, float]] = []
+    buckets: dict[tuple[int, int], list[tuple[float, float]]] = {}
+
+    def add(x: float, y: float, force: bool = False) -> None:
+        pt = (round(x, 2), round(y, 2))
+        bx, by = int(math.floor(pt[0] / min_sep)), int(math.floor(pt[1] / min_sep))
+        if not force:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for ox, oy in buckets.get((bx + dx, by + dy), ()):
+                        if (pt[0] - ox) ** 2 + (pt[1] - oy) ** 2 < min_sep2:
+                            return
+        else:
+            if pt in buckets.get((bx, by), ()):
+                return
+        buckets.setdefault((bx, by), []).append(pt)
+        out.append(pt)
+
+    # 1. Every derived room's label point (always kept so no small room is missed)
+    rooms = site.named_rooms()
+    for room, _lb in rooms:
         x, y = room.label_point
         if ok(x, y):
-            out.append((round(x, 2), round(y, 2)))
-        for x0, y0, x1, y1 in room.rects:
-            if (x1 - x0) * (y1 - y0) >= 0.6:
-                cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-                if ok(cx, cy):
-                    out.append((round(cx, 2), round(cy, 2)))
+            add(x, y, force=True)
     # 2. Doorway-aligned ceiling spots (0.55 m either side of open doors/passages to maximise diffraction + LoS)
     for w in walls:
         for h in w.holes:
@@ -188,15 +204,22 @@ def candidates(site: ws.Site, z: float) -> list[tuple[float, float]]:
                 for off in (-0.55, 0.55):
                     pt = (w.a + off, mid) if w.axis == "x" else (mid, w.a + off)
                     if ok(*pt):
-                        out.append((round(pt[0], 2), round(pt[1], 2)))
-    # 3. Regular indoor grid
+                        add(pt[0], pt[1])
+    # 3. Room rectangle centres (covers L-shaped rooms and corridors)
+    for room, _lb in rooms:
+        for x0, y0, x1, y1 in room.rects:
+            if (x1 - x0) * (y1 - y0) >= 0.6:
+                cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                if ok(cx, cy):
+                    add(cx, cy)
+    # 4. Regular indoor grid
     nx, ny = max(1, int(site.width / step)), max(1, int(site.depth / step))
     for j in range(ny):
         for i in range(nx):
             x, y = (i + 0.5) * site.width / nx, (j + 0.5) * site.depth / ny
             if ok(x, y):
-                out.append((round(x, 2), round(y, 2)))
-    return list(dict.fromkeys(out))
+                add(x, y)
+    return out
 
 
 # ---------------------------------------------------------------------------- choosing & aligning spots
@@ -277,16 +300,24 @@ class _Cover:
 
 def _polish_positions(site: ws.Site, coords: list[tuple[float, float]], z: float, tx_dbm: float,
                       base: np.ndarray, target: float, field_of, outside, walls,
-                      passes: int = 2) -> tuple[list[tuple[float, float]], list[np.ndarray]]:
-    """Continuous sub-decimetre minimax coordinate alignment (60 cm -> 25 cm -> 10 cm -> 4 cm).
+                      passes: int = 2, fields: list[np.ndarray] | None = None,
+                      only_indices: list[int] | None = None,
+                      progress_cb=None) -> tuple[list[tuple[float, float]], list[np.ndarray]]:
+    """Continuous sub-decimetre minimax coordinate alignment.
     Maximises: (1) cells >= target, (2) worst-case + 1st-percentile floor signal, (3) symmetric headroom."""
     n = len(coords)
     if n == 0:
         return [], []
-    fields = [field_of(x, y, z, tx_dbm) for x, y in coords]
+    fields = list(fields) if fields is not None else [field_of(x, y, z, tx_dbm) for x, y in coords]
     T = F32(target)
-    dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (0.7071, 0.7071), (-0.7071, 0.7071),
-            (0.7071, -0.7071), (-0.7071, -0.7071))
+    cardinals = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
+    diagonals = ((0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071))
+    adj_diag = {
+        (1.0, 0.0): ((0.7071, 0.7071), (0.7071, -0.7071)),
+        (-1.0, 0.0): ((-0.7071, 0.7071), (-0.7071, -0.7071)),
+        (0.0, 1.0): ((0.7071, 0.7071), (-0.7071, 0.7071)),
+        (0.0, -1.0): ((0.7071, -0.7071), (-0.7071, -0.7071)),
+    }
 
     def obj(sig: np.ndarray) -> tuple[int, float]:
         cov = int((sig >= T).sum())
@@ -296,10 +327,21 @@ def _polish_positions(site: ws.Site, coords: list[tuple[float, float]], z: float
         return cov, 2.5 * w_min + 1.5 * p01 + head
 
     pts = list(coords)
-    steps = (0.60, 0.25, 0.10, 0.04) if n <= 24 else (0.50, 0.18, 0.06)
+    indices = list(range(n)) if only_indices is None else list(only_indices)
+    if only_indices is not None:
+        steps = (0.55, 0.20, 0.06)
+    elif n <= 10:
+        steps = (0.55, 0.22, 0.08, 0.04)
+    elif n <= 20:
+        steps = (0.55, 0.20, 0.06)
+    else:
+        steps = (0.50, 0.15)
+    total_work = max(1, passes * len(indices))
+    done_work = 0
+
     for _p in range(passes):
         any_moved = False
-        for k in range(n):
+        for k in indices:
             others = base.copy()
             for j in range(n):
                 if j != k:
@@ -308,9 +350,21 @@ def _polish_positions(site: ws.Site, coords: list[tuple[float, float]], z: float
             cur_f = fields[k]
             cur_sc = obj(np.maximum(others, cur_f))
             for st in steps:
-                for _it in range(3):
+                for _it in range(2):
                     best_step = None
-                    for dx, dy in dirs:
+                    best_card = None
+                    for dx, dy in cardinals:
+                        nx_, ny_ = cur_x + dx * st, cur_y + dy * st
+                        if not _spot_ok(site, nx_, ny_, z, outside, walls, WALL_CLEAR_M):
+                            continue
+                        tf = field_of(nx_, ny_, z, tx_dbm)
+                        sc = obj(np.maximum(others, tf))
+                        if sc[0] > cur_sc[0] or (sc[0] == cur_sc[0] and sc[1] > cur_sc[1] + 1e-4):
+                            if best_step is None or sc[0] > best_step[0][0] or (
+                                    sc[0] == best_step[0][0] and sc[1] > best_step[0][1]):
+                                best_step = (sc, nx_, ny_, tf)
+                                best_card = (dx, dy)
+                    for dx, dy in (adj_diag[best_card] if best_card is not None else diagonals):
                         nx_, ny_ = cur_x + dx * st, cur_y + dy * st
                         if not _spot_ok(site, nx_, ny_, z, outside, walls, WALL_CLEAR_M):
                             continue
@@ -326,6 +380,9 @@ def _polish_positions(site: ws.Site, coords: list[tuple[float, float]], z: float
                     any_moved = True
             pts[k] = (round(cur_x, 2), round(cur_y, 2))
             fields[k] = cur_f
+            done_work += 1
+            if progress_cb is not None:
+                progress_cb(done_work, total_work, k + 1, n)
         if not any_moved:
             break
     return pts, fields
@@ -364,9 +421,10 @@ def _own_conflicts(site: ws.Site, band: str, walls) -> tuple[list, list]:
 
 
 def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list,
-              force_width: int | None = None) -> tuple[int, list, list]:
+              force_width: int | None = None, run_24: bool = True,
+              walls=None) -> tuple[int, list, list]:
     """Channels for every radio; the widest width of the plan's band with no two of your radios sharing one."""
-    walls = site.walls()
+    walls = site.walls() if walls is None else walls
     band = opts.band
     widths = [w for w in (80, 40, 20) if w in wc.WIDTHS[band]] if band != "2.4" else [20]
     if force_width is not None and force_width in widths:
@@ -377,7 +435,7 @@ def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list,
     for w in widths:
         for i in placed:
             site.aps[i].set_radio(band, True, width=w, channel=0)
-        wi.auto_channels(site, bands=[band])
+        wi.auto_channels(site, bands=[band], walls=walls)
         own, theirs = _own_conflicts(site, band, walls)
         chosen = w
         if not own:
@@ -389,37 +447,103 @@ def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list,
         r = ap.radio(band)
         if r is not None:
             ap.set_radio(band, True, tx_dbm=min(r.tx_dbm, wc.legal_eirp(band, r.channel, r.width)))
-    if opts.dual_band and band != "2.4":
+    if run_24 and opts.dual_band and band != "2.4":
         _quiet_24(site, placed, walls, notes)
     return chosen, own, theirs
 
 
 def _quiet_24(site: ws.Site, placed: set, walls, notes: list) -> None:
-    """2.4 GHz has three channels that do not overlap: turn down, then switch off, the radios that would share."""
+    """2.4 GHz has three channels that do not overlap: turn down, then switch off, the radios that would share.
+    Caches the 2.4 GHz unit-power path-loss matrix once so up to 60 rounds finish in milliseconds."""
+    ems = site.emitters("2.4", own=True, neighbours=True)
+    own = [e for e in ems if not e.neighbour]
+    if not own:
+        return
+    others = [e for e in ems if e.neighbour]
+    n = len(own)
+
+    def _unit(e: ws.Emitter, tx: float) -> ws.Emitter:
+        return ws.Emitter(e.name, e.x, e.y, e.z, tx, "2.4", 0, e.width, e.neighbour, e.index, e.mount)
+
+    unit_own = [_unit(e, 0.0) for e in own]
+    unit_other = [_unit(e, e.tx_dbm) for e in others]
+    unit_db = [[0.0 if i == j else site.rssi(unit_own[j], (a.x, a.y, a.z), walls)
+                for j in range(n)] for i, a in enumerate(own)]
+    other_lin = [[wi._lin(site.rssi(unit_other[k], (a.x, a.y, a.z), walls))
+                  for k in range(len(others))] for a in own]
+    other_ch_w = [(e.channel, e.width) for e in others]
+    cands = [wc.plan_channels("2.4", e.width) or [e.channel] for e in own]
+    chan = [e.channel if e.channel in c else c[0] for e, c in zip(own, cands)]
+    tx = [float(e.tx_dbm) for e in own]
+    active = [True] * n
+
+    ov_cache: dict[tuple[int, int, int, int], tuple[float, int]] = {}
+
+    def _ov_bo(ch_b: int, w_b: int, ch_a: int, w_a: int) -> tuple[float, int]:
+        key = (ch_b, w_b, ch_a, w_a)
+        val = ov_cache.get(key)
+        if val is None:
+            fb, fa = wc.centre_mhz("2.4", ch_b, w_b), wc.centre_mhz("2.4", ch_a, w_a)
+            ov = wc.overlap_db(fb, w_b, fa, w_a)
+            half = (w_a + w_b) / 2.0
+            bo = 2 if abs(fa - fb) < 1.0 else (1 if abs(fa - fb) < half - 2.0 else 0)
+            val = (ov, bo)
+            ov_cache[key] = val
+        return val
+
     off: list[str] = []
-    lowered: set = set()
+    lowered: set[str] = set()
     for _round in range(60):
-        wi.auto_channels(site, bands=["2.4"])
-        own, _ = _own_conflicts(site, "2.4", walls)
-        own = [c for c in own if c.a.index in placed or c.b.index in placed]
-        if not own:
+        act_idx = [i for i in range(n) if active[i]]
+        if len(act_idx) <= 1:
             break
+        m = len(act_idx)
+        g_own = [[0.0 if a == b else wi._lin(unit_db[act_idx[a]][act_idx[b]] + tx[act_idx[b]])
+                  for b in range(m)] for a in range(m)]
+        g_other = [other_lin[i] for i in act_idx]
+        sub_ch = wi._solve_channels("2.4", [own[i].width for i in act_idx], [cands[i] for i in act_idx],
+                                    [chan[i] for i in act_idx], g_own, other_ch_w, g_other)
+        for pos, i in enumerate(act_idx):
+            chan[i] = sub_ch[pos]
+
         tally: dict[int, int] = {}
-        for c in own:
-            for e in (c.a, c.b):
-                if e.index in placed:
-                    tally[e.index] = tally.get(e.index, 0) + 1
-        i = max(tally, key=lambda k: (tally[k], site.aps[k].radio("2.4").tx_dbm if site.aps[k].radio("2.4") else 0))
-        ap = site.aps[i]
-        r = ap.radio("2.4")
-        if r is None:
+        for pos_a, ia in enumerate(act_idx):
+            ea = own[ia]
+            for pos_b in range(pos_a + 1, m):
+                ib = act_idx[pos_b]
+                eb = own[ib]
+                if ea.index not in placed and eb.index not in placed:
+                    continue
+                if eb.index < ea.index:
+                    ia_, ib_, ea_, eb_ = ib, ia, eb, ea
+                else:
+                    ia_, ib_, ea_, eb_ = ia, ib, ea, eb
+                ov, bo = _ov_bo(chan[ib_], eb_.width, chan[ia_], ea_.width)
+                if ov <= wc.NO_OVERLAP_DB:
+                    continue
+                if wi.shares(unit_db[ia_][ib_] + tx[ib_], ov, bo):
+                    if ea_.index in placed:
+                        tally[ia_] = tally.get(ia_, 0) + 1
+                    if eb_.index in placed:
+                        tally[ib_] = tally.get(ib_, 0) + 1
+        if not tally:
             break
-        if r.tx_dbm - 3.0 >= MIN_TX_24:
-            ap.set_radio("2.4", True, tx_dbm=r.tx_dbm - 3.0)
-            lowered.add(ap.name)
+        pick = max(tally, key=lambda idx: (tally[idx], tx[idx]))
+        if tx[pick] - 3.0 >= MIN_TX_24:
+            tx[pick] -= 3.0
+            lowered.add(own[pick].name)
+        else:
+            active[pick] = False
+            off.append(own[pick].name)
+
+    for i, e in enumerate(own):
+        ap = site.aps[e.index]
+        if active[i]:
+            ap.set_radio("2.4", True, channel=chan[i], tx_dbm=tx[i])
         else:
             ap.set_radio("2.4", False)
-            off.append(ap.name)
+    if any(active):
+        wi.auto_channels(site, bands=["2.4"], walls=walls)
     if off:
         notes.append("2.4 GHz switched off on " + (", ".join(off) if len(off) <= 4 else f"{len(off)} access points")
                      + " (it would share one of its three channels).")
@@ -533,12 +657,17 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
             break
 
     placed_spots = [spots[c] for c in chosen]
+    aligned_fields = [S[c] for c in chosen]
     # Continuous sub-decimetre minimax coordinate alignment
     if opts.perfect_align and placed_spots:
-        tell(0.75, "aligning access points to sub-decimetre accuracy")
+        tell(0.72, "aligning access points to sub-decimetre accuracy")
+
+        def _polish_cb(done: int, total: int, ap_i: int, ap_n: int) -> None:
+            tell(0.72 + 0.12 * done / total, f"aligning access point {ap_i} of {ap_n}")
+
         placed_spots, aligned_fields = _polish_positions(
             work, placed_spots, z, opts.tx_dbm, base, eff_target, field_of, outside, walls,
-            passes=2 if len(placed_spots) <= 20 else 1)
+            passes=2 if len(placed_spots) <= 10 else 1, fields=aligned_fields, progress_cb=_polish_cb)
         # Try one more prune pass now that continuous alignment lifted cell edges
         if len(placed_spots) > 1:
             combined = base.copy()
@@ -574,21 +703,24 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
     tell(0.85, "picking channels and verifying SINR")
     work, names, placed = _build_work(placed_spots)
     notes: list[str] = []
-    width, own, theirs = _channels(work, opts, placed, notes)
+    width, own, theirs = _channels(work, opts, placed, notes, run_24=False, walls=walls)
     final, sinr, bidir = _evaluate_floor(work, eng, mask, band)
 
     # SINR & bidirectional SNR closure loop (when min_sinr_db is requested)
     if sinr_goal > 0.0:
-        for _repair in range(12):
+        for repair_i in range(12):
             bad = (final < F32(opts.target_dbm)) | (sinr < F32(sinr_goal)) | (bidir < F32(sinr_goal))
             bad_reach = bad & (reach >= F32(opts.target_dbm))
             if int((~bad).sum()) >= need or not bad_reach.any():
                 break
+            frac = 0.87 + 0.09 * repair_i / 12.0
             # First try narrowing channel width to reduce thermal noise & eliminate co-channel/adjacent interference
             if band != "2.4" and width > 20:
                 next_w = 40 if width == 80 else 20
+                tell(frac, f"trying {next_w} MHz channels for cleaner SNR")
                 trial_notes: list[str] = []
-                tw, town, ttheirs = _channels(work, opts, placed, trial_notes, force_width=next_w)
+                tw, town, ttheirs = _channels(work, opts, placed, trial_notes, force_width=next_w,
+                                              run_24=False, walls=walls)
                 t_fin, t_sinr, t_bidir = _evaluate_floor(work, eng, mask, band)
                 t_ok = int(((t_fin >= F32(opts.target_dbm)) & (t_sinr >= F32(sinr_goal))
                             & (t_bidir >= F32(sinr_goal))).sum())
@@ -600,11 +732,12 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
                     continue
                 else:
                     # restore previous width
-                    width, own, theirs = _channels(work, opts, placed, notes, force_width=width)
+                    width, own, theirs = _channels(work, opts, placed, notes, force_width=width,
+                                                   run_24=False, walls=walls)
             if len(placed_spots) >= opts.max_aps:
                 break
             # Add an AP targeting the worst failing reachable cells (e.g. near a neighbour or tricky corner)
-            tell(0.90, f"closing SINR / coverage gap ({len(placed_spots) + 1} APs)")
+            tell(frac, f"closing coverage / SNR gap ({len(placed_spots) + 1} APs)")
             # Score every candidate spot by how strongly it lifts failing cells
             fail_idx = np.flatnonzero(bad_reach)
             fail_S = S[:, fail_idx]
@@ -621,19 +754,29 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
             if spots[best_c] in placed_spots:
                 break
             placed_spots.append(spots[best_c])
-            # Polish the newly added AP locally so it aligns cleanly with the rest
+            aligned_fields.append(S[best_c])
+            # Polish ONLY the newly added AP locally so it aligns cleanly with the rest
             if opts.perfect_align:
-                placed_spots, _ = _polish_positions(
-                    work, placed_spots, z, opts.tx_dbm, base, eff_target, field_of, outside, walls, passes=1)
+                placed_spots, aligned_fields = _polish_positions(
+                    work, placed_spots, z, opts.tx_dbm, base, eff_target, field_of, outside, walls,
+                    passes=1, fields=aligned_fields, only_indices=[len(placed_spots) - 1])
             work, names, placed = _build_work(placed_spots)
             notes = []
-            width, own, theirs = _channels(work, opts, placed, notes, force_width=width)
+            width, own, theirs = _channels(work, opts, placed, notes, force_width=width,
+                                           run_24=False, walls=walls)
             final, sinr, bidir = _evaluate_floor(work, eng, mask, band)
 
+    # Tune 2.4 GHz radios once, after the primary band layout is final
+    if opts.dual_band and band != "2.4":
+        tell(0.97, "tuning 2.4 GHz channels")
+        _quiet_24(work, placed, walls, notes)
+
     # Final verification on the full-resolution indoor floor plane
+    tell(0.98, "verifying full floor coverage")
     ver_eng, ver_mask = (eng, mask) if max_cells == CELLS else _plane_engine(work, max_cells=CELLS)
     v_final, v_sinr, v_bidir = _evaluate_floor(work, ver_eng, ver_mask, band)
     v_cells = int(ver_mask.sum())
+    tell(1.0, "done")
 
     if int((v_final >= F32(opts.target_dbm)).sum()) < int(math.ceil(v_cells * opts.goal_pct / 100.0)) \
             and len(placed_spots) >= opts.max_aps:

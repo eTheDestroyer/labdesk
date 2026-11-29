@@ -267,11 +267,118 @@ def channel_conflicts(site: ws.Site, walls=None) -> list[Conflict]:
 DFS_PENALTY_DBM = -92.0           # planning: a DFS channel counts as if a faint radio sat on it (radar risk)
 
 
-def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
+def _solve_channels(band: str, own_w: list[int], cands: list[list[int]], init_chan: list[int],
+                    g_own: list[list[float]], other_ch_w: list[tuple[int, int]],
+                    g_other: list[list[float]]) -> list[int]:
+    """Fast greedy + 1-opt + O(N)-delta 2-opt channel solver using precomputed overlap tables."""
+    n = len(own_w)
+    if n == 0:
+        return []
+    own_keys = {(ch, own_w[i]) for i in range(n) for ch in cands[i]}
+    all_keys = own_keys | set(other_ch_w)
+    centres = {k: wc.centre_mhz(band, k[0], k[1]) for k in all_keys}
+    ov: dict[tuple[int, int, int, int], float] = {}
+    for k1 in all_keys:
+        c1, w1 = centres[k1], k1[1]
+        for k2 in own_keys:
+            ov[(k1[0], w1, k2[0], k2[1])] = _lin(wc.overlap_db(c1, w1, centres[k2], k2[1]))
+    dfs_pen = {k: (_lin(DFS_PENALTY_DBM) if wc.is_dfs(band, k[0], k[1]) else 0.0) for k in own_keys}
+
+    fixed_cost: list[dict[int, float]] = []
+    for i in range(n):
+        wi_ = own_w[i]
+        go = g_other[i]
+        fc: dict[int, float] = {}
+        for ch in cands[i]:
+            tot = dfs_pen[(ch, wi_)]
+            for k, (och, ow) in enumerate(other_ch_w):
+                tot += go[k] * ov[(och, ow, ch, wi_)]
+            fc[ch] = tot
+        fixed_cost.append(fc)
+
+    chan = list(init_chan)
+    cand_sets = [set(c) for c in cands]
+
+    def cost_of(i: int, ch: int) -> float:
+        wi_ = own_w[i]
+        tot = fixed_cost[i][ch]
+        gi = g_own[i]
+        for j in range(n):
+            if j == i:
+                continue
+            cj, wj = chan[j], own_w[j]
+            tot += gi[j] * ov[(cj, wj, ch, wi_)] + g_own[j][i] * ov[(ch, wi_, cj, wj)]
+        return tot
+
+    def pair_cost(i: int, ci: int, j: int, cj: int) -> float:
+        wi_, wj = own_w[i], own_w[j]
+        return g_own[i][j] * ov[(cj, wj, ci, wi_)] + g_own[j][i] * ov[(ci, wi_, cj, wj)]
+
+    def total_cost(assign: list[int]) -> float:
+        tot = 0.0
+        for i in range(n):
+            ci, wi_ = assign[i], own_w[i]
+            tot += fixed_cost[i][ci]
+            gi = g_own[i]
+            for j in range(i + 1, n):
+                cj, wj = assign[j], own_w[j]
+                tot += gi[j] * ov[(cj, wj, ci, wi_)] + g_own[j][i] * ov[(ci, wi_, cj, wj)]
+        return tot
+
+    init_cost = total_cost(init_chan)
+    order = sorted(range(n), key=lambda i: -(sum(g_own[i]) + sum(g_other[i])))
+    placed: list[int] = []
+    for i in order:                                       # greedy: the most crowded radio picks first
+        wi_ = own_w[i]
+        gi = g_own[i]
+        best_c, best_ch = None, cands[i][0]
+        for ch in cands[i]:
+            c = fixed_cost[i][ch]
+            for j in placed:
+                cj, wj = chan[j], own_w[j]
+                c += gi[j] * ov[(cj, wj, ch, wi_)] + g_own[j][i] * ov[(ch, wi_, cj, wj)]
+            if best_c is None or c < best_c - 1e-18:
+                best_c, best_ch = c, ch
+        chan[i] = best_ch
+        placed.append(i)
+
+    for _sweep in range(16):                              # 1-opt coordinate descent + O(N)-delta 2-opt pair swaps
+        moved = False
+        for i in order:
+            now = cost_of(i, chan[i])
+            for ch in cands[i]:
+                if ch == chan[i]:
+                    continue
+                c = cost_of(i, ch)
+                if c < now * 0.999 - 1e-18:
+                    now, chan[i], moved = c, ch, True
+        if not moved and n <= 40:
+            base_tot = total_cost(chan)
+            for idx_a, i in enumerate(order):
+                for j in order[idx_a + 1:]:
+                    ci, cj = chan[i], chan[j]
+                    if ci == cj or cj not in cand_sets[i] or ci not in cand_sets[j]:
+                        continue
+                    old_ij = cost_of(i, ci) + cost_of(j, cj) - pair_cost(i, ci, j, cj)
+                    chan[i], chan[j] = cj, ci
+                    new_ij = cost_of(i, cj) + cost_of(j, ci) - pair_cost(i, cj, j, ci)
+                    t_new = base_tot - old_ij + new_ij
+                    if t_new < base_tot * 0.999 - 1e-18:
+                        base_tot, moved = t_new, True
+                    else:
+                        chan[i], chan[j] = ci, cj
+        if not moved:
+            break
+    if total_cost(chan) >= init_cost * 0.999 - 1e-18:
+        chan = list(init_chan)                            # keep existing plan if already optimal (idempotent)
+    return chan
+
+
+def auto_channels(site: ws.Site, bands=None, walls=None) -> list[tuple]:
     """Give your radios the channels that interfere least with each other and with the neighbours (who are
     kept as they are): a greedy start, then improving one radio at a time until nothing gets better.  Widths are
     kept.  Returns [(access point name, band, old channel, new channel)] for the radios that changed."""
-    walls = site.walls()
+    walls = site.walls() if walls is None else walls
     changes = []
     for band in bands or ws.BANDS:
         ems = site.emitters(band, own=True, neighbours=True)
@@ -283,81 +390,17 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
         def _neutral(e: ws.Emitter) -> ws.Emitter:
             return ws.Emitter(e.name, e.x, e.y, e.z, e.tx_dbm, band, 0, e.width, e.neighbour, e.index, e.mount)
 
-        neut = [_neutral(e) for e in own + others]
-        gain = {(i, j): _lin(site.rssi(neut[j], (a.x, a.y, a.z), walls))
-                for i, a in enumerate(own) for j in range(len(neut)) if i != j}
+        neut_own = [_neutral(e) for e in own]
+        neut_other = [_neutral(e) for e in others]
+        n = len(own)
+        g_own = [[0.0 if i == j else _lin(site.rssi(neut_own[j], (a.x, a.y, a.z), walls))
+                  for j in range(n)] for i, a in enumerate(own)]
+        g_other = [[_lin(site.rssi(neut_other[k], (a.x, a.y, a.z), walls))
+                    for k in range(len(others))] for a in own]
         cands = [wc.plan_channels(band, e.width) or [e.channel] for e in own]
-        chan = [e.channel if e.channel in c else c[0] for e, c in zip(own, cands)]
-
-        def as_em(i: int, ch: int) -> ws.Emitter:
-            e = own[i]
-            return ws.Emitter(e.name, e.x, e.y, e.z, e.tx_dbm, band, ch, e.width, False, e.index, e.mount)
-
-        def cost_of(i: int, ch: int) -> float:
-            me = as_em(i, ch)
-            total = _lin(DFS_PENALTY_DBM) if wc.is_dfs(band, ch, me.width) else 0.0
-            for j, other in enumerate(own + others):
-                if j == i:
-                    continue
-                o = as_em(j, chan[j]) if j < len(own) else other
-                total += gain[(i, j)] * _lin(wc.radio_overlap_db(o, me))       # what I hear
-                if j < len(own):
-                    total += gain[(j, i)] * _lin(wc.radio_overlap_db(me, o))   # what I do to them
-            return total
-
-        def total_cost(assign: list[int]) -> float:
-            tot = 0.0
-            for i in range(len(own)):
-                me = as_em(i, assign[i])
-                if wc.is_dfs(band, assign[i], me.width):
-                    tot += _lin(DFS_PENALTY_DBM)
-                for j in range(i + 1, len(own)):
-                    o = as_em(j, assign[j])
-                    tot += gain[(i, j)] * _lin(wc.radio_overlap_db(o, me))
-                    tot += gain[(j, i)] * _lin(wc.radio_overlap_db(me, o))
-                for k, other in enumerate(others):
-                    tot += gain[(i, len(own) + k)] * _lin(wc.radio_overlap_db(other, me))
-            return tot
-
-        init_chan = list(chan)
-        init_cost = total_cost(init_chan)
-        order = sorted(range(len(own)), key=lambda i: -sum(gain[(i, j)] for j in range(len(own) + len(others))
-                                                           if j != i))
-        placed: set = set()
-        for i in order:                                   # greedy: the most crowded radio picks first
-            best = None
-            for ch in cands[i]:
-                c = _placed_cost(i, ch, placed, own, others, gain, as_em, chan, band)
-                if best is None or c < best[0] - 1e-18:
-                    best = (c, ch)
-            chan[i] = best[1]
-            placed.add(i)
-        for _sweep in range(16):                          # 1-opt coordinate descent + 2-opt pair swaps
-            moved = False
-            for i in order:
-                now = cost_of(i, chan[i])
-                for ch in cands[i]:
-                    c = cost_of(i, ch)
-                    if c < now * 0.999 - 1e-18:
-                        now, chan[i], moved = c, ch, True
-            if not moved and len(own) <= 40:
-                base_tot = total_cost(chan)
-                for idx_a, i in enumerate(order):
-                    for j in order[idx_a + 1:]:
-                        if chan[i] == chan[j]:
-                            continue
-                        if chan[j] not in cands[i] or chan[i] not in cands[j]:
-                            continue
-                        chan[i], chan[j] = chan[j], chan[i]
-                        t_new = total_cost(chan)
-                        if t_new < base_tot * 0.999 - 1e-18:
-                            base_tot, moved = t_new, True
-                        else:
-                            chan[i], chan[j] = chan[j], chan[i]
-            if not moved:
-                break
-        if total_cost(chan) >= init_cost * 0.999 - 1e-18:
-            chan = init_chan                              # keep existing plan if already optimal (idempotent)
+        init_chan = [e.channel if e.channel in c else c[0] for e, c in zip(own, cands)]
+        chan = _solve_channels(band, [e.width for e in own], cands, init_chan, g_own,
+                               [(e.channel, e.width) for e in others], g_other)
         for i, e in enumerate(own):
             if chan[i] != e.channel or not (site.aps[e.index].radio(band) or ws.Radio()).channel:
                 ap = site.aps[e.index]
@@ -365,16 +408,3 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
                 if chan[i] != e.channel:
                     changes.append((e.name, band, e.channel, chan[i]))
     return changes
-
-
-def _placed_cost(i, ch, placed, own, others, gain, as_em, chan, band) -> float:
-    """Greedy step: what radio ``i`` on ``ch`` hears from and does to the radios placed so far and the
-    neighbours."""
-    me = as_em(i, ch)
-    total = _lin(DFS_PENALTY_DBM) if wc.is_dfs(band, ch, me.width) else 0.0
-    for j in placed:
-        o = as_em(j, chan[j])
-        total += gain[(i, j)] * _lin(wc.radio_overlap_db(o, me)) + gain[(j, i)] * _lin(wc.radio_overlap_db(me, o))
-    for k, other in enumerate(others):
-        total += gain[(i, len(own) + k)] * _lin(wc.radio_overlap_db(other, me))
-    return total

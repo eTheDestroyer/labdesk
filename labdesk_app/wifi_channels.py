@@ -49,6 +49,7 @@ def is_channel(band: str, ch) -> bool:
     return isinstance(ch, int) and ch in CHANNELS.get(band, ())
 
 
+@lru_cache(maxsize=2048)
 def block(band: str, ch: int, width: int) -> tuple[int, ...] | None:
     """The 20 MHz channels a ``width`` MHz channel with primary ``ch`` occupies, or None when Israel does not
     allow it (or the width does not exist in the band)."""
@@ -80,6 +81,7 @@ def fit_width(band: str, ch: int, width: int) -> int:
     return max(below) if below else 20
 
 
+@lru_cache(maxsize=2048)
 def centre_mhz(band: str, ch: int, width: int) -> float:
     """Centre frequency of the whole (bonded) channel."""
     chans = block(band, ch, width) or (ch,)

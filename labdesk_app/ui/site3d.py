@@ -2255,11 +2255,16 @@ class SiteWindow(QWidget):
             self.live_detail.setText("Click 'Make Whole Floor Green' below or add an AP.")
             return
         plane = self.view.plane
-        mask = wf.indoor_mask(s, self.view.engine.grid)
-        vals = plane[mask] if (mask is not None and mask.shape == plane.shape and mask.any()) else plane.ravel()
+        g = self.view.engine.grid
+        mask = wf.indoor_mask(s, g)
+        mask = np.ones(plane.shape, bool) if (mask is None or mask.shape != plane.shape) else mask.copy()
+        for o in s.obstacles:
+            if o.z0 <= s.slice_z <= o.z0 + o.h:
+                mask[np.ix_((g.yd > o.y) & (g.yd < o.y + o.d), (g.xd > o.x) & (g.xd < o.x + o.w))] = False
+        vals = plane[mask] if mask.any() else plane.ravel()
         pct_55 = 100.0 * float((vals >= -55.0).mean()) if vals.size else 0.0
         worst = float(vals.min()) if vals.size else ws.NO_SIGNAL
-        conflicts = [c for c in wi.channel_conflicts(s) if not c.b.neighbour]
+        conflicts = [c for c in wi.channel_conflicts(s, self.view._walls) if not c.b.neighbour]
         pct_i = int(round(pct_55))
         self.live_bar.setValue(pct_i)
         if pct_55 >= 99.0 and not conflicts:
@@ -3474,7 +3479,7 @@ class SiteWindow(QWidget):
             if dlg is None:
                 return True
             dlg.setLabelText(what[:1].upper() + what[1:] + "…")
-            dlg.setValue(int(f * 100))
+            dlg.setValue(min(99, int(f * 100)))
             QApplication.processEvents()
             return not dlg.wasCanceled()
 

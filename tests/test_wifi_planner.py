@@ -211,3 +211,35 @@ def test_ap_hardware_models_sprites_and_round_trip():
     win.resize(1200, 760)
     assert not win.grab().isNull()
     win.close()
+
+
+def test_channel_solver_and_progress_never_stalls_at_85():
+    """Regression: auto_channels + _quiet_24 must stay fast on 30+ APs and progress must move smoothly past 85 %."""
+    import time
+    s = ws.Site(40.0, 30.0, 3.0, clutter="home")
+    for x in (25.0, 50.0, 75.0):
+        s.partitions.append(ws.Partition("x", x, material="drywall", openings=[ws.door(50.0, 1.0)]))
+    for i in range(30):
+        ap = ws.AccessPoint(f"AP{i + 1}", 3.0 + (i % 6) * 6.5, 3.0 + (i // 6) * 5.5, 2.7, 20.0, "5")
+        ap.set_radio("2.4", True, tx_dbm=20.0)
+        s.aps.append(ap)
+    placed = set(range(len(s.aps)))
+    walls = s.walls()
+
+    t0 = time.monotonic()
+    wi.auto_channels(s, bands=["5"], walls=walls)
+    dt5 = time.monotonic() - t0
+    assert dt5 < 1.5, f"auto_channels(5GHz, 30 APs) too slow: {dt5:.2f}s"
+
+    t1 = time.monotonic()
+    notes: list[str] = []
+    wp._quiet_24(s, placed, walls, notes)
+    dt24 = time.monotonic() - t1
+    assert dt24 < 1.5, f"_quiet_24(30 APs) too slow: {dt24:.2f}s"
+
+    # Progress callback on a multi-room floor plan ticks smoothly past 85 % all the way to >= 98 %
+    ticks: list[float] = []
+    res = wp.plan_perfect_green(flat(), progress=lambda f, _w: ticks.append(f) or True)
+    assert res.covered_pct >= 99.9 and res.uplink_ok_pct >= 99.9
+    assert any(0.72 < f < 0.85 for f in ticks), ticks
+    assert max(ticks) >= 0.98, ticks
