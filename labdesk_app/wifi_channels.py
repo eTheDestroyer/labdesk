@@ -193,3 +193,23 @@ def channel_overlap_db(tx, band: str, ch: int, width: int = 20) -> float:
     if tx.band != band:
         return NO_OVERLAP_DB
     return overlap_db(centre_mhz(tx.band, tx.channel, tx.width), tx.width, centre_mhz(band, ch, width), width)
+
+
+def blocks_overlap(a, b) -> int:
+    """Channel overlap level between two radios on the same band:
+    2 = shared primary 20 MHz channel (or overlapping 2.4 GHz channel within 15 MHz);
+    1 = overlapping bonded 20 MHz subchannels (secondary overlap);
+    0 = non-overlapping channels or different bands."""
+    if a.band != b.band:
+        return 0
+    if a.band == "2.4":
+        fa, fb = centre_mhz(a.band, a.channel, a.width), centre_mhz(b.band, b.channel, b.width)
+        half = (a.width + b.width) / 2.0
+        if abs(fa - fb) < 1.0:
+            return 2
+        return 1 if abs(fa - fb) < half - 2.0 else 0
+    if a.channel == b.channel:
+        return 2
+    ba = block(a.band, a.channel, a.width) or (a.channel,)
+    bb = block(b.band, b.channel, b.width) or (b.channel,)
+    return 1 if (set(ba) & set(bb)) else 0

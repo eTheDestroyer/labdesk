@@ -29,22 +29,30 @@ from . import wifi_channels as wc
 from . import wifi_link as wl
 from . import wifi_site as ws
 
-CCA_PD_DBM = -82.0                # a Wi-Fi radio waits for a transmission on its channel it hears this loud
-CCA_ED_DBM = -62.0                # ... and for any energy this loud in its channel
+CCA_PD_DBM = -82.0                # IEEE 802.11 primary 20 MHz preamble-detect CCA threshold
+CCA_SEC_DBM = -72.0               # IEEE 802.11 secondary 20 MHz energy-detect CCA threshold
+CCA_ED_DBM = -62.0                # non-Wi-Fi / adjacent-channel energy-detect CCA threshold
 SAME_CHANNEL_DB = -3.0            # overlap above this: the other radio is on the same channel (its preamble decodes)
 NO_DBM = ws.NO_SIGNAL
 F32 = np.float32
 
 
 def noise_dbm(width: int) -> float:
-    return wl.NOISE_20MHZ_DBM + 3.0 * math.log2(max(20, int(width)) / 20.0)
+    return wl.NOISE_20MHZ_DBM + 10.0 * math.log10(max(20, int(width)) / 20.0)
 
 
-def shares(level_dbm: float, overlap_db: float) -> bool:
+def shares(level_dbm: float, overlap_db: float, block_overlap: int = 0) -> bool:
     """True when a radio whose power here is ``level_dbm`` and whose spectrum lands ``overlap_db`` in my
-    channel makes my radio wait (it takes airtime from me)."""
+    channel makes my radio wait (it takes airtime from me).  ``block_overlap`` (0/1/2 from
+    ``wifi_channels.blocks_overlap``) applies IEEE 802.11 primary (-82 dBm) and secondary (-72 dBm) CCA."""
     inside = level_dbm + overlap_db
-    return (overlap_db >= SAME_CHANNEL_DB and inside >= CCA_PD_DBM) or inside >= CCA_ED_DBM
+    if inside >= CCA_ED_DBM:
+        return True
+    if (block_overlap >= 2 or overlap_db >= SAME_CHANNEL_DB) and inside >= CCA_PD_DBM:
+        return True
+    if block_overlap == 1 and inside >= CCA_SEC_DBM:
+        return True
+    return False
 
 
 def _db(lin: float) -> float:
@@ -100,7 +108,7 @@ def reading(site: ws.Site, pt: tuple, band: str, walls=None, emitters=None) -> R
             continue
         ov = wc.radio_overlap_db(e, s)
         inter += _lin(v + ov)
-        if shares(v, ov):
+        if shares(v, ov, wc.blocks_overlap(e, s)):
             out.sharing.append((e, v + ov))
     out.interference = _db(inter)
     out.sinr = sv - _db(_lin(out.noise) + inter)
@@ -181,9 +189,12 @@ class Metrics:
                     continue
                 inter += lins[m] * F32(10.0 ** (ov / 10.0))
                 inside = v + F32(ov)
+                bo = wc.blocks_overlap(e, s)
                 share = inside >= F32(CCA_ED_DBM)
-                if ov >= SAME_CHANNEL_DB:
+                if bo >= 2 or ov >= SAME_CHANNEL_DB:
                     share |= inside >= F32(CCA_PD_DBM)
+                elif bo == 1:
+                    share |= inside >= F32(CCA_SEC_DBM)
                 count += share
             n = F32(10.0 ** (noise_dbm(s.width) / 10.0))
             sinr = self.signal - _db_arr(inter + n)
@@ -248,7 +259,7 @@ def channel_conflicts(site: ws.Site, walls=None) -> list[Conflict]:
                 if ov <= wc.NO_OVERLAP_DB:
                     continue
                 v = site.rssi(b, (a.x, a.y, a.z), walls)
-                if shares(v, ov):
+                if shares(v, ov, wc.blocks_overlap(b, a)):
                     out.append(Conflict(a, b, v + ov))
     return out
 
@@ -268,15 +279,19 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
         if not own:
             continue
         others = [e for e in ems if e.neighbour]
-        # power of radio j at radio i (mW)
-        gain = {(i, j): _lin(site.rssi(b, (a.x, a.y, a.z), walls))
-                for i, a in enumerate(own) for j, b in enumerate(own + others) if i != j}
+        # channel-neutral path power of radio j at radio i (mW): keeps optimisation independent of starting channel
+        def _neutral(e: ws.Emitter) -> ws.Emitter:
+            return ws.Emitter(e.name, e.x, e.y, e.z, e.tx_dbm, band, 0, e.width, e.neighbour, e.index, e.mount)
+
+        neut = [_neutral(e) for e in own + others]
+        gain = {(i, j): _lin(site.rssi(neut[j], (a.x, a.y, a.z), walls))
+                for i, a in enumerate(own) for j in range(len(neut)) if i != j}
         cands = [wc.plan_channels(band, e.width) or [e.channel] for e in own]
         chan = [e.channel if e.channel in c else c[0] for e, c in zip(own, cands)]
 
         def as_em(i: int, ch: int) -> ws.Emitter:
             e = own[i]
-            return ws.Emitter(e.name, e.x, e.y, e.z, e.tx_dbm, band, ch, e.width, False, e.index)
+            return ws.Emitter(e.name, e.x, e.y, e.z, e.tx_dbm, band, ch, e.width, False, e.index, e.mount)
 
         def cost_of(i: int, ch: int) -> float:
             me = as_em(i, ch)
@@ -290,6 +305,22 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
                     total += gain[(j, i)] * _lin(wc.radio_overlap_db(me, o))   # what I do to them
             return total
 
+        def total_cost(assign: list[int]) -> float:
+            tot = 0.0
+            for i in range(len(own)):
+                me = as_em(i, assign[i])
+                if wc.is_dfs(band, assign[i], me.width):
+                    tot += _lin(DFS_PENALTY_DBM)
+                for j in range(i + 1, len(own)):
+                    o = as_em(j, assign[j])
+                    tot += gain[(i, j)] * _lin(wc.radio_overlap_db(o, me))
+                    tot += gain[(j, i)] * _lin(wc.radio_overlap_db(me, o))
+                for k, other in enumerate(others):
+                    tot += gain[(i, len(own) + k)] * _lin(wc.radio_overlap_db(other, me))
+            return tot
+
+        init_chan = list(chan)
+        init_cost = total_cost(init_chan)
         order = sorted(range(len(own)), key=lambda i: -sum(gain[(i, j)] for j in range(len(own) + len(others))
                                                            if j != i))
         placed: set = set()
@@ -301,7 +332,7 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
                     best = (c, ch)
             chan[i] = best[1]
             placed.add(i)
-        for _sweep in range(12):                          # then improve one radio at a time
+        for _sweep in range(16):                          # 1-opt coordinate descent + 2-opt pair swaps
             moved = False
             for i in order:
                 now = cost_of(i, chan[i])
@@ -309,8 +340,24 @@ def auto_channels(site: ws.Site, bands=None) -> list[tuple]:
                     c = cost_of(i, ch)
                     if c < now * 0.999 - 1e-18:
                         now, chan[i], moved = c, ch, True
+            if not moved and len(own) <= 40:
+                base_tot = total_cost(chan)
+                for idx_a, i in enumerate(order):
+                    for j in order[idx_a + 1:]:
+                        if chan[i] == chan[j]:
+                            continue
+                        if chan[j] not in cands[i] or chan[i] not in cands[j]:
+                            continue
+                        chan[i], chan[j] = chan[j], chan[i]
+                        t_new = total_cost(chan)
+                        if t_new < base_tot * 0.999 - 1e-18:
+                            base_tot, moved = t_new, True
+                        else:
+                            chan[i], chan[j] = chan[j], chan[i]
             if not moved:
                 break
+        if total_cost(chan) >= init_cost * 0.999 - 1e-18:
+            chan = init_chan                              # keep existing plan if already optimal (idempotent)
         for i, e in enumerate(own):
             if chan[i] != e.channel or not (site.aps[e.index].radio(band) or ws.Radio()).channel:
                 ap = site.aps[e.index]

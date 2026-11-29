@@ -103,4 +103,111 @@ def test_window_plans_and_undoes():
     assert [a.name for a in win.site.aps] == ["Router"] and not win.p_undo.isEnabled()
     win.flush()
     assert [a["name"] for a in saved[-1]["aps"]] == ["Router"]
+    # one-click Perfect Green Floor button guarantees >= -55 dBm & >= 25 dB SNR on the simulated phone everywhere
+    pg = win.perfect_green_floor(show_progress=False)
+    assert pg is not None and pg.covered_pct == pytest.approx(100.0)
+    assert pg.sinr_ok_pct == pytest.approx(100.0) and pg.uplink_ok_pct == pytest.approx(100.0)
+    assert pg.min_rssi_dbm >= -55.0 and pg.min_sinr_db >= 25.0 and pg.min_uplink_snr_db >= 25.0
+    assert not pg.conflicts and not win.r_perfect_status.isHidden() and "✓" in win.r_perfect_status.text()
+    win.undo_plan()
+    assert [a.name for a in win.site.aps] == ["Router"] and win.r_perfect_status.isHidden()
+    win.close()
+
+
+def test_perfect_green_floor_guarantees_phone_rssi_and_snr_everywhere():
+    """Verify against the point-by-point simulated phone (wifi_anim.phone_reading + wifi_link.link) that
+    every indoor point receives >= -55 dBm and >= 25 dB bidirectional SNR after Perfect Green alignment."""
+    from labdesk_app import wifi_anim as wa
+    from labdesk_app import wifi_link as wl
+    for site in (flat(), ws.demo_site()):
+        res = wp.plan_perfect_green(site)
+        assert res.covered_pct == pytest.approx(100.0)
+        assert res.sinr_ok_pct == pytest.approx(100.0)
+        assert res.uplink_ok_pct == pytest.approx(100.0)
+        assert res.min_rssi_dbm >= -55.0 and res.min_sinr_db >= 25.0 and res.min_uplink_snr_db >= 25.0
+        assert not res.conflicts
+        aligned = ws.Site.from_dict(site.to_dict())
+        aligned.aps = res.aps
+        walls = aligned.walls()
+        xs = np.arange(0.3, aligned.width - 0.2, 0.7)
+        ys = np.arange(0.3, aligned.depth - 0.2, 0.7)
+        checked = 0
+        for x in xs:
+            for y in ys:
+                if any(o.x < x < o.x + o.w and o.y < y < o.y + o.d and o.z0 <= aligned.slice_z <= o.z0 + o.h
+                       for o in aligned.obstacles):
+                    continue
+                rd = wa.phone_reading(aligned, (float(x), float(y), aligned.slice_z), walls=walls)
+                lk = wl.link(aligned, rd.signal, rd.serving, rd.interference, len(rd.sharing))
+                assert rd.serving is not None
+                assert rd.signal >= -55.0, (x, y, rd.signal)
+                assert rd.sinr >= 25.0, (x, y, rd.sinr)
+                assert lk is not None and lk.snr_db >= 25.0, (x, y, lk.snr_db)
+                checked += 1
+        assert checked > 40
+
+
+def test_scientific_physics_fresnel_diffraction_antenna_and_160mhz():
+    """Direct tests of the upgraded RF physics: Fresnel oblique attenuation, frequency-dependent ITU-R P.526
+    knife-edge diffraction, 3D antenna radiation patterns, 160 MHz link budget and secondary CCA."""
+    from labdesk_app import wifi_link as wl
+    # 1. Oblique incidence monotonically increases concrete wall loss and stays exact at normal incidence
+    assert ws.oblique_loss_db(18.0, 5.31, 1.0) == pytest.approx(18.0)
+    assert ws.oblique_loss_db(18.0, 5.31, 0.7) > ws.oblique_loss_db(18.0, 5.31, 0.9) > 18.0
+    assert ws.oblique_loss_db(18.0, 5.31, 0.25) > 20.5
+    # 2. Knife-edge diffraction is stronger at 2.4 GHz (longer wavelength) than at 6 GHz
+    s = ws.Site(10.0, 8.0, 3.0, clutter="home")
+    s.partitions = [ws.Partition("x", 50.0, material="mamad_20", openings=[ws.door(50.0, 0.9, open=True)])]
+    # Point 0.6 m into the concrete shadow beside the open door: 2.4 GHz diffracts better than 6 GHz
+    l24 = s.wall_loss((2.0, 4.0, 1.0), (8.0, 5.2, 1.0), "2.4")
+    l6 = s.wall_loss((2.0, 4.0, 1.0), (8.0, 5.2, 1.0), "6")
+    assert l24 < ws.MATERIALS["mamad_20"].loss[0] - 5.0
+    assert l6 < ws.MATERIALS["mamad_20"].loss[2] - 10.0
+    assert l24 < l6
+    # 3. 3D antenna patterns: ceiling radiates downward (-8 dB straight up); omni peaks horizontally
+    assert ws.antenna_gain_db("ceiling", -2.0, 2.0) == pytest.approx(0.0)
+    assert ws.antenna_gain_db("ceiling", 2.0, 2.0) == pytest.approx(-8.0)
+    assert ws.antenna_gain_db("omni", 0.0, 5.0) == pytest.approx(0.0)
+    assert ws.antenna_gain_db("omni", 5.0, 5.0) == pytest.approx(-12.0)
+    assert ws.antenna_gain_db("isotropic", 5.0, 5.0) == pytest.approx(0.0)
+    # 4. 160 MHz 802.11ax link budget no longer crashes and delivers 2402 Mbit/s at MCS 11 (uplink = -43 dBm)
+    ap160 = ws.Emitter("AP1", 2.0, 4.0, 2.7, 20.0, "5", 36, 160)
+    lk = wl.link(s, -38.0, ap160)
+    assert lk is not None and lk.mcs == 11 and lk.rate_hi == pytest.approx(2402.0) and lk.shannon_mbps > 2402.0
+    # 5. Secondary 20 MHz overlap triggers IEEE 802.11 secondary CCA at -72 dBm inside the channel
+    e80 = ws.Emitter("A", 1, 1, 2.6, 20, "5", 36, 80)
+    e20 = ws.Emitter("B", 5, 1, 2.6, 20, "5", 40, 20)
+    assert wi.shares(-64.0, -6.0, wi.wc.blocks_overlap(e80, e20)) is True   # -70 dBm inside >= -72 dBm secondary CCA
+    assert wi.shares(-68.0, -6.0, wi.wc.blocks_overlap(e80, e20)) is False  # -74 dBm inside < -72 dBm
+
+
+def test_ap_hardware_models_sprites_and_round_trip():
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from labdesk_app.ui import site3d as s3
+    # Every non-generic built-in model ships with a real loadable PNG sprite
+    for key, m in ws.AP_MODELS.items():
+        ap = ws.AccessPoint("AP1", 2.0, 2.0, 2.4, model=key)
+        if key == "generic":
+            assert s3.ap_pixmap(ap) is None
+        else:
+            pm = s3.ap_pixmap(ap)
+            assert pm is not None and not pm.isNull() and pm.width() == 256, key
+    # Persistence round-trip preserves model & custom image, while generic stays v1-clean
+    s = ws.demo_site()
+    assert not s.uses_v2()
+    s.aps[0].model = "ruckus_h350"
+    assert s.uses_v2()
+    back = ws.Site.from_dict(s.to_dict())
+    assert back.aps[0].model == "ruckus_h350"
+    # UI selector updates AP model, mount and thumbnail, and Apply-to-All propagates cleanly
+    win = s3.SiteWindow(flat(), gl=False)
+    win.perfect_green_floor(show_progress=False)
+    win.ap_list.setCurrentRow(0)
+    win.a_model.setCurrentIndex(win.a_model.findData("meraki_mr46"))
+    assert win.site.aps[0].model == "meraki_mr46" and win.a_preview.pixmap() is not None
+    win._apply_model_to_all()
+    assert all(a.model == "meraki_mr46" for a in win.site.aps if not a.neighbour)
+    win.resize(1200, 760)
+    assert not win.grab().isNull()
     win.close()

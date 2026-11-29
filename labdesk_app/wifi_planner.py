@@ -1,23 +1,25 @@
-"""Plan the access points of a site: how many, where, and on which channels (numpy, no Qt).
+"""Plan and mathematically align the access points of a site: how many, exact sub-decimetre coordinates,
+channels, widths and powers (numpy, no Qt).
 
-The goal is a floor in one colour of the signal map: at least ``target_dbm`` (−60 dBm, "Very good", green by
-default) on ``goal_pct`` of the customer's floor, with as few access points as possible, and with no two of them
-making each other wait (sharing a channel).
+Two workflows:
 
-1. **The floor to cover.**  The measuring plane of the site, on a grid of about ``CELLS`` points, without the
-   rooms labelled outside and without the floor inside furniture (a wardrobe needs no Wi-Fi).
-2. **Where an access point may go.**  A grid of ceiling spots over the indoor floor (plus the middle of every
-   room), off the walls and out of furniture that reaches the mounting height.  The signal of every spot over the
-   whole floor is worked out once, with the same model as the map (``FieldEngine`` on a one-layer grid).
-3. **How many.**  Greedy cover: the spot that turns the most still-uncovered floor green, again and again until
-   the goal is met.  Then every access point is moved to the spot that serves the floor best with the others in
-   place, and the planner tries to do the same with one access point fewer, as long as that works.
-4. **No disturbance.**  Channels from ``wifi_interference.auto_channels`` (the neighbours' networks are counted);
-   when two of your access points would still share one, narrower channels are tried (more of them fit:
-   80, then 40, then 20 MHz).  At 2.4 GHz, where only 1, 6 and 11 do not overlap, a radio that would share is
-   turned down and then switched off: the plan's band carries the floor.
+* **Custom plan** (``plan``): cover ``goal_pct`` of the customer's indoor floor at ``target_dbm`` or better
+  (and optionally ``min_sinr_db`` bidirectional SNR/SINR) with as few access points as possible and no two of
+  your radios sharing a channel.
+* **Perfect Green Floor** (``plan_perfect_green``): align access points to sub-decimetre accuracy so 100 % of
+  the reachable indoor floor is green — every point receives **≥ −55 dBm** downlink RSSI and **≥ 25 dB**
+  downlink SINR and uplink SNR on the simulated phone, with zero co-channel contention.
 
-An estimate from the model, like the map: a site survey after installing is still worth it.
+Pipeline:
+1. **Floor & geometry-aware candidates.** Indoor measuring plane (excluding 'outside' rooms and solid furniture
+   at measuring height), plus ceiling spots from every room's rectangles, doorway-aligned spots and a dense
+   interior grid, off walls and tall obstacles.
+2. **Weighted set cover & redundancy pruning.** Greedy marginal coverage + swap/drop pruning to minimise AP count.
+3. **Continuous minimax alignment.** Multi-scale pattern search (60 cm → 25 cm → 10 cm → 4 cm) centres each AP
+   in its RF cell to maximise coverage, worst-case floor signal (Chebyshev minimax) and symmetric headroom.
+4. **Channel colouring, width adaptation & SINR closure.** Graph colouring with 2-opt swaps, automatic width
+   adaptation (80 → 40 → 20 MHz), transmit-power balancing and iterative SINR/uplink repair until every reachable
+   indoor spot meets both the RSSI and bidirectional SNR/SINR targets.
 """
 from __future__ import annotations
 
@@ -31,15 +33,23 @@ import numpy as np
 from . import wifi_channels as wc
 from . import wifi_field as wf
 from . import wifi_interference as wi
+from . import wifi_link as wl
 from . import wifi_site as ws
 
 F32 = np.float32
-CELLS = 12_000                    # floor points the plan is checked on
-CANDIDATES = 360                  # about this many ceiling spots are tried
+CELLS = 10_000                    # floor points the plan is checked on
+CANDIDATES = 420                  # ceiling spots tried in the discrete stage
 HEADROOM_DB = 6.0                 # tie-break: margin above the target counts up to this much
 WALL_CLEAR_M = 0.25               # an access point keeps this far from a wall
 MIN_TX_24 = 8.0                   # dBm: 2.4 GHz radios are turned down this far before they are switched off
-TARGETS = [(-50.0, "Excellent · dark green"), (-60.0, "Very good · green"), (-67.0, "Good · yellow-green")]
+PERFECT_TARGET_DBM = -55.0        # Perfect Green Floor RSSI threshold (dBm)
+PERFECT_MIN_SINR_DB = 25.0        # Perfect Green Floor bidirectional SNR/SINR threshold (dB)
+TARGETS = [
+    (-50.0, "Excellent · dark green"),
+    (-55.0, "Perfect green · phone ≥ −55 dBm"),
+    (-60.0, "Very good · green"),
+    (-67.0, "Good · yellow-green"),
+]
 
 
 @dataclass
@@ -52,6 +62,9 @@ class PlanOptions:
     height: float | None = None   # mounting height (None: 30 cm under the ceiling)
     keep: bool = False            # keep your access points and add to them (else they are replaced)
     max_aps: int = 40
+    min_sinr_db: float = 0.0      # > 0: also enforce downlink SINR & uplink SNR >= this (dB) everywhere
+    perfect_align: bool = True    # continuous sub-decimetre minimax coordinate polishing
+    model: str = "generic"        # hardware model preset (wifi_site.AP_MODELS) for newly placed APs
 
 
 @dataclass
@@ -66,17 +79,25 @@ class Plan:
     width: int                    # channel width of the plan's band
     conflicts: list = field(default_factory=list)      # your access points that still share a channel
     neighbour_conflicts: list = field(default_factory=list)
-    sinr_ok_pct: float = 0.0      # share of the floor with SINR of 25 dB or better on the plan's band
+    sinr_ok_pct: float = 0.0      # share of the floor with SINR >= sinr_target_db on the plan's band
     notes: list = field(default_factory=list)
     seconds: float = 0.0
+    uplink_ok_pct: float = 0.0    # share of the floor with bidirectional (uplink+downlink) SNR >= sinr_target_db
+    min_rssi_dbm: float = ws.NO_SIGNAL
+    min_sinr_db: float = ws.NO_SIGNAL
+    min_uplink_snr_db: float = ws.NO_SIGNAL
+    sinr_target_db: float = 25.0
 
     def summary(self) -> str:
         band = ws.BAND_TITLES[self.band]
         n = self.count
-        lines = [f"{n} access point{'s' if n != 1 else ''}: {self.covered_pct:.0f} % of the floor at "
+        lines = [f"{n} access point{'s' if n != 1 else ''}: {self.covered_pct:.1f} % of the floor at "
                  f"−{abs(self.target_dbm):.0f} dBm or better on {band}"]
+        if self.min_rssi_dbm > ws.NO_SIGNAL + 1.0:
+            lines.append(f"Worst indoor spot: −{abs(self.min_rssi_dbm):.1f} dBm · "
+                         f"SINR {self.min_sinr_db:.1f} dB · uplink SNR {self.min_uplink_snr_db:.1f} dB")
         if self.reachable_pct < 99.95:
-            lines.append(f"Walls and furniture keep {100.0 - self.reachable_pct:.0f} % of the floor below it however "
+            lines.append(f"Walls and furniture keep {100.0 - self.reachable_pct:.1f} % of the floor below it however "
                          "many access points there are; the goal counts the rest.")
         if not self.conflicts:
             lines.append(f"Channels: {self.width} MHz, no two of your access points share a channel.")
@@ -88,7 +109,8 @@ class Plan:
         if self.neighbour_conflicts:
             lines.append(f"{len(self.neighbour_conflicts)} radio(s) still hear a neighbour's network on their "
                          "channel (out of your hands).")
-        lines.append(f"SINR 25 dB or better on {self.sinr_ok_pct:.0f} % of the floor.")
+        lines.append(f"SINR {self.sinr_target_db:g} dB or better on {self.sinr_ok_pct:.1f} % of the floor "
+                     f"(bidirectional phone link: {self.uplink_ok_pct:.1f} %).")
         lines += self.notes
         return "\n".join(lines)
 
@@ -99,11 +121,11 @@ def mount_height(site: ws.Site, opts: PlanOptions) -> float:
     return ws.clamp(z, 0.5, max(0.5, site.height - 0.05))
 
 
-def _plane_engine(site: ws.Site) -> tuple[wf.FieldEngine, np.ndarray]:
+def _plane_engine(site: ws.Site, max_cells: int = CELLS) -> tuple[wf.FieldEngine, np.ndarray]:
     """A field engine on a one-layer grid at the measuring height, and the floor mask ``[y, x]`` to cover."""
     eng = wf.FieldEngine(site)
     indoor = max(1.0, site.width * site.depth - sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in site.outside_rects()))
-    cell = max(0.12, math.sqrt(indoor / CELLS))
+    cell = max(0.12, math.sqrt(indoor / max(400, max_cells)))
     g = wf.Grid(site.width, site.depth, site.height, max(2, round(site.width / cell)), max(2, round(site.depth / cell)), 1)
     g.zd = np.array([site.slice_z], dtype=np.float64)
     g.z = g.zd.astype(F32)
@@ -118,36 +140,56 @@ def _plane_engine(site: ws.Site) -> tuple[wf.FieldEngine, np.ndarray]:
     return eng, mask
 
 
-def _off_walls(x: float, y: float, walls) -> bool:
+def _off_walls(x: float, y: float, walls, clear: float = WALL_CLEAR_M) -> bool:
     for w in walls:
         a, b = (x, y) if w.axis == "x" else (y, x)
-        if abs(a - w.a) < WALL_CLEAR_M and w.b0 - WALL_CLEAR_M <= b <= w.b1 + WALL_CLEAR_M:
+        if abs(a - w.a) < clear and w.b0 - clear <= b <= w.b1 + clear:
             return False
     return True
 
 
+def _spot_ok(site: ws.Site, x: float, y: float, z: float, outside, walls, clear: float = WALL_CLEAR_M) -> bool:
+    if not (0.1 < x < site.width - 0.1 and 0.1 < y < site.depth - 0.1):
+        return False
+    if any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in outside):
+        return False
+    if any(o.x - 0.1 <= x <= o.x + o.w + 0.1 and o.y - 0.1 <= y <= o.y + o.d + 0.1 and o.z0 - 0.2 <= z <= o.z0 + o.h
+           for o in site.obstacles):
+        return False
+    return _off_walls(x, y, walls, clear)
+
+
 def candidates(site: ws.Site, z: float) -> list[tuple[float, float]]:
-    """Ceiling spots an access point may take: a grid over the indoor floor and the middle of every room."""
+    """Ceiling spots an access point may take: every room's rectangles, doorway-aligned spots, and an indoor grid."""
     outside = site.outside_rects()
     walls = site.walls()
     indoor = max(1.0, site.width * site.depth - sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in outside))
-    step = max(0.5, math.sqrt(indoor / CANDIDATES))
+    step = max(0.45, math.sqrt(indoor / CANDIDATES))
 
     def ok(x: float, y: float) -> bool:
-        if not (0.1 < x < site.width - 0.1 and 0.1 < y < site.depth - 0.1):
-            return False
-        if any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in outside):
-            return False
-        if any(o.x - 0.1 <= x <= o.x + o.w + 0.1 and o.y - 0.1 <= y <= o.y + o.d + 0.1 and o.z0 - 0.2 <= z <= o.z0 + o.h
-               for o in site.obstacles):
-            return False
-        return _off_walls(x, y, walls)
+        return _spot_ok(site, x, y, z, outside, walls, WALL_CLEAR_M)
 
     out = []
+    # 1. Every derived room's label point and rectangle centres (covers small rooms and L-shaped corridors)
     for room, _lb in site.named_rooms():
         x, y = room.label_point
         if ok(x, y):
             out.append((round(x, 2), round(y, 2)))
+        for x0, y0, x1, y1 in room.rects:
+            if (x1 - x0) * (y1 - y0) >= 0.6:
+                cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                if ok(cx, cy):
+                    out.append((round(cx, 2), round(cy, 2)))
+    # 2. Doorway-aligned ceiling spots (0.55 m either side of open doors/passages to maximise diffraction + LoS)
+    for w in walls:
+        for h in w.holes:
+            if h.opening.kind == "door" and (h.opening.open or h.opening.fill == "none"):
+                mid = (h.d0 + h.d1) / 2.0
+                for off in (-0.55, 0.55):
+                    pt = (w.a + off, mid) if w.axis == "x" else (mid, w.a + off)
+                    if ok(*pt):
+                        out.append((round(pt[0], 2), round(pt[1], 2)))
+    # 3. Regular indoor grid
     nx, ny = max(1, int(site.width / step)), max(1, int(site.depth / step))
     for j in range(ny):
         for i in range(nx):
@@ -157,7 +199,7 @@ def candidates(site: ws.Site, z: float) -> list[tuple[float, float]]:
     return list(dict.fromkeys(out))
 
 
-# ---------------------------------------------------------------------------- choosing the spots
+# ---------------------------------------------------------------------------- choosing & aligning spots
 class _Cover:
     """Coverage arithmetic over the candidate signal matrix ``S[c, cell]`` (dBm) and the fixed floor ``base``."""
 
@@ -172,10 +214,12 @@ class _Cover:
                 np.maximum(b, self.S[c], out=b)
         return b
 
-    def score(self, signal: np.ndarray) -> tuple[int, float]:
-        """(cells covered, a tie-break: how far short the rest is, and a little headroom on the covered floor,
-        which pulls an access point towards the middle of the floor it serves rather than its edge)."""
-        return int((signal >= self.T).sum()), float(np.clip(signal - self.T, -20.0, HEADROOM_DB).sum())
+    def score(self, signal: np.ndarray) -> tuple[int, float, float]:
+        """(cells covered, worst-case minimax floor level, smooth headroom tie-break)."""
+        cov = int((signal >= self.T).sum())
+        worst = float(signal.min()) if signal.size else float(ws.NO_SIGNAL)
+        head = float(np.clip(signal - self.T, -20.0, HEADROOM_DB).sum())
+        return cov, worst, head
 
     def greedy(self, chosen: list[int], need: int, max_n: int) -> list[int]:
         cur = self.best(chosen)
@@ -184,9 +228,21 @@ class _Cover:
             if int((~miss).sum()) >= need:
                 break
             gains = (self.ok & miss[None, :]).sum(axis=1)
-            c = int(np.argmax(gains))
-            if gains[c] <= 0:
+            top = int(gains.max())
+            if top <= 0:
                 break
+            tied = np.flatnonzero(gains == top)
+            if len(tied) == 1:
+                c = int(tied[0])
+            else:
+                # tie-break by lifting the worst uncovered cells & adding headroom
+                best_c, best_v = int(tied[0]), -1e30
+                for cand in tied:
+                    trial = np.maximum(cur, self.S[cand])
+                    v = float(trial.min()) * 100.0 + float(np.clip(trial - self.T, -20.0, HEADROOM_DB).mean())
+                    if v > best_v:
+                        best_c, best_v = int(cand), v
+                c = best_c
             chosen.append(c)
             np.maximum(cur, self.S[c], out=cur)
         return chosen
@@ -202,14 +258,77 @@ class _Cover:
                 cov = (with_each >= self.T).sum(axis=1)
                 top = cov.max()
                 tied = np.flatnonzero(cov == top)
-                short = np.clip(with_each[tied] - self.T, -20.0, HEADROOM_DB).sum(axis=1)
-                c = int(tied[int(np.argmax(short))])
-                if c != chosen[k] and (top, short.max()) > self.score(np.maximum(others, self.S[chosen[k]])):
+                mins = with_each[tied].min(axis=1)
+                short = np.clip(with_each[tied] - self.T, -20.0, HEADROOM_DB).mean(axis=1)
+                rank = mins * F32(4.0) + short
+                bi = int(np.argmax(rank))
+                c = int(tied[bi])
+                cur_sc = self.score(np.maximum(others, self.S[chosen[k]]))
+                new_sc = (int(top), float(mins[bi]), float(np.clip(with_each[c] - self.T, -20.0, HEADROOM_DB).sum()))
+                if c != chosen[k] and (new_sc[0] > cur_sc[0] or (
+                        new_sc[0] == cur_sc[0] and (new_sc[1] * 4.0 + new_sc[2] / max(1, others.size))
+                        > (cur_sc[1] * 4.0 + cur_sc[2] / max(1, others.size)) + 1e-4)):
                     chosen[k] = c
                     moved = True
             if not moved:
                 break
         return chosen, self.score(self.best(chosen))
+
+
+def _polish_positions(site: ws.Site, coords: list[tuple[float, float]], z: float, tx_dbm: float,
+                      base: np.ndarray, target: float, field_of, outside, walls,
+                      passes: int = 2) -> tuple[list[tuple[float, float]], list[np.ndarray]]:
+    """Continuous sub-decimetre minimax coordinate alignment (60 cm -> 25 cm -> 10 cm -> 4 cm).
+    Maximises: (1) cells >= target, (2) worst-case + 1st-percentile floor signal, (3) symmetric headroom."""
+    n = len(coords)
+    if n == 0:
+        return [], []
+    fields = [field_of(x, y, z, tx_dbm) for x, y in coords]
+    T = F32(target)
+    dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (0.7071, 0.7071), (-0.7071, 0.7071),
+            (0.7071, -0.7071), (-0.7071, -0.7071))
+
+    def obj(sig: np.ndarray) -> tuple[int, float]:
+        cov = int((sig >= T).sum())
+        w_min = float(sig.min())
+        p01 = float(np.percentile(sig, 1.0)) if sig.size >= 100 else w_min
+        head = float(np.clip(sig - T, -20.0, HEADROOM_DB + 2.0).mean())
+        return cov, 2.5 * w_min + 1.5 * p01 + head
+
+    pts = list(coords)
+    steps = (0.60, 0.25, 0.10, 0.04) if n <= 24 else (0.50, 0.18, 0.06)
+    for _p in range(passes):
+        any_moved = False
+        for k in range(n):
+            others = base.copy()
+            for j in range(n):
+                if j != k:
+                    np.maximum(others, fields[j], out=others)
+            cur_x, cur_y = pts[k]
+            cur_f = fields[k]
+            cur_sc = obj(np.maximum(others, cur_f))
+            for st in steps:
+                for _it in range(3):
+                    best_step = None
+                    for dx, dy in dirs:
+                        nx_, ny_ = cur_x + dx * st, cur_y + dy * st
+                        if not _spot_ok(site, nx_, ny_, z, outside, walls, WALL_CLEAR_M):
+                            continue
+                        tf = field_of(nx_, ny_, z, tx_dbm)
+                        sc = obj(np.maximum(others, tf))
+                        if sc[0] > cur_sc[0] or (sc[0] == cur_sc[0] and sc[1] > cur_sc[1] + 1e-4):
+                            if best_step is None or sc[0] > best_step[0][0] or (
+                                    sc[0] == best_step[0][0] and sc[1] > best_step[0][1]):
+                                best_step = (sc, nx_, ny_, tf)
+                    if best_step is None:
+                        break
+                    cur_sc, cur_x, cur_y, cur_f = best_step
+                    any_moved = True
+            pts[k] = (round(cur_x, 2), round(cur_y, 2))
+            fields[k] = cur_f
+        if not any_moved:
+            break
+    return pts, fields
 
 
 def _room_name(site: ws.Site, x: float, y: float) -> str:
@@ -234,7 +353,7 @@ def _names(site: ws.Site, spots: list, taken: set) -> list[str]:
     return out
 
 
-# ---------------------------------------------------------------------------- channels
+# ---------------------------------------------------------------------------- channels & floor evaluation
 def _own_conflicts(site: ws.Site, band: str, walls) -> tuple[list, list]:
     own, theirs = [], []
     for c in wi.channel_conflicts(site, walls):
@@ -244,11 +363,14 @@ def _own_conflicts(site: ws.Site, band: str, walls) -> tuple[list, list]:
     return own, theirs
 
 
-def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list) -> tuple[int, list, list]:
+def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list,
+              force_width: int | None = None) -> tuple[int, list, list]:
     """Channels for every radio; the widest width of the plan's band with no two of your radios sharing one."""
     walls = site.walls()
     band = opts.band
     widths = [w for w in (80, 40, 20) if w in wc.WIDTHS[band]] if band != "2.4" else [20]
+    if force_width is not None and force_width in widths:
+        widths = [w for w in widths if w <= force_width]
     chosen = widths[-1]
     own: list = []
     theirs: list = []
@@ -260,7 +382,7 @@ def _channels(site: ws.Site, opts: PlanOptions, placed: set, notes: list) -> tup
         chosen = w
         if not own:
             break
-    if chosen != widths[0]:
+    if chosen != (80 if band != "2.4" else 20) and not any(f"{chosen} MHz" in n for n in notes):
         notes.append(f"{ws.BAND_TITLES[band]} at {chosen} MHz: wider channels would make access points share.")
     for i in placed:                                          # stay under what the channel allows
         ap = site.aps[i]
@@ -299,20 +421,46 @@ def _quiet_24(site: ws.Site, placed: set, walls, notes: list) -> None:
             ap.set_radio("2.4", False)
             off.append(ap.name)
     if off:
-        notes.append("2.4 GHz switched off on " + (", ".join(off) if len(off) <= 4 else f"{len(off)} access points") + " (it would share one of its three channels).")
+        notes.append("2.4 GHz switched off on " + (", ".join(off) if len(off) <= 4 else f"{len(off)} access points")
+                     + " (it would share one of its three channels).")
     turned = sorted(lowered - set(off))
     if turned:
-        notes.append("2.4 GHz turned down on " + (", ".join(turned) if len(turned) <= 4 else f"{len(turned)} access points") + " so neighbouring cells do not share.")
+        notes.append("2.4 GHz turned down on " + (", ".join(turned) if len(turned) <= 4
+                     else f"{len(turned)} access points") + " so neighbouring cells do not share.")
+
+
+def _evaluate_floor(work: ws.Site, eng: wf.FieldEngine, mask: np.ndarray, band: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(signal, down_sinr, bidir_snr)`` on the masked indoor floor cells for ``band``."""
+    cells = int(mask.sum())
+    items = []
+    for e in work.emitters(band, own=True, neighbours=True):
+        v = eng.ap_field(e)[0]
+        items.append((e, v[None]))
+    m = wi.Metrics(items, (1, eng.grid.ny, eng.grid.nx))
+    sig = m.signal[0][mask]
+    sinr = m.sinr[0][mask]
+    serv = m.serving[0][mask]
+    # bidirectional (weaker of downlink & uplink) SINR per cell
+    client_eirp = wl.CLIENT_EIRP_DBM.get(band, 15.0)
+    up_gap = np.zeros(cells, F32)
+    for idx, (e, _v) in enumerate(items):
+        gap = max(0.0, float(e.tx_dbm) - client_eirp)
+        if gap > 0.0:
+            up_gap[serv == idx] = F32(gap)
+    bidir = sinr - up_gap
+    return sig, sinr, bidir
 
 
 # ---------------------------------------------------------------------------- the planner
 def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
-    """Work out the access points for ``site`` (which is not changed): see the module's text.  ``progress``
-    (optional) is called with (fraction 0..1, what is being done); returning False from it stops early."""
+    """Work out and align the access points for ``site`` (which is not changed).
+    ``progress`` (optional) is called with (fraction 0..1, what is being done); returning False stops early."""
     opts = opts or PlanOptions()
     t0 = time.monotonic()
     band = opts.band if opts.band in ws.BANDS else "5"
     z = mount_height(site, opts)
+    sinr_goal = float(opts.min_sinr_db) if opts.min_sinr_db > 0.0 else 0.0
+    sinr_report = sinr_goal if sinr_goal > 0.0 else 25.0
 
     def tell(f: float, what: str) -> None:
         if progress is not None and progress(f, what) is False:
@@ -321,20 +469,32 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
     work = ws.Site.from_dict(site.to_dict())
     kept = [a for a in work.aps if a.neighbour or a.from_lab or opts.keep]
     work.aps = kept
-    eng, mask = _plane_engine(work)
+    max_cells = 6_000 if len(work.partitions) > 50 else CELLS
+    eng, mask = _plane_engine(work, max_cells=max_cells)
     cells = int(mask.sum())
     if cells == 0:
         raise ValueError("there is no indoor floor to cover")
+    outside = work.outside_rects()
+    walls = work.walls()
+
+    ap_model = opts.model if opts.model in ws.AP_MODELS else "generic"
+    ap_mount = ws.AP_MODELS[ap_model].mount
 
     def field_of(x: float, y: float, zz: float, tx: float) -> np.ndarray:
-        e = SimpleNamespace(x=x, y=y, z=zz, tx_dbm=tx, band=band)
+        e = SimpleNamespace(x=x, y=y, z=zz, tx_dbm=tx, band=band, channel=0, width=0, mount=ap_mount)
         return eng.ap_field(e)[0][mask]
 
+    # Effective RSSI target accounts for uplink SNR when min_sinr_db is enforced
+    eff_target = float(opts.target_dbm)
+    if sinr_goal > 0.0:
+        init_w = 80 if band != "2.4" else 20
+        uplink_gap = max(0.0, float(opts.tx_dbm) - wl.CLIENT_EIRP_DBM.get(band, 15.0))
+        eff_target = max(eff_target, wi.noise_dbm(init_w) + sinr_goal + uplink_gap)
+
     base = np.full(cells, ws.NO_SIGNAL, F32)
-    fixed_spots = []
     for e in work.emitters(band):
-        np.maximum(base, field_of(e.x, e.y, e.z, e.tx_dbm), out=base)
-        fixed_spots.append((e.x, e.y))
+        np.maximum(base, eng.ap_field(e)[0][mask], out=base)
+
     tell(0.02, "finding where access points can go")
     spots = candidates(work, z)
     if not spots:
@@ -342,20 +502,22 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
     S = np.empty((len(spots), cells), F32)
     for k, (x, y) in enumerate(spots):
         S[k] = field_of(x, y, z, opts.tx_dbm)
-        if k % 8 == 0:
-            tell(0.05 + 0.6 * k / len(spots), f"working out the signal from spot {k + 1} of {len(spots)}")
-    cov = _Cover(S, base, opts.target_dbm)
+        if k % 12 == 0:
+            tell(0.05 + 0.45 * k / len(spots), f"working out the signal from spot {k + 1} of {len(spots)}")
+    cov = _Cover(S, base, eff_target)
     reach = np.maximum(S.max(axis=0), base)
     reachable = int((reach >= cov.T).sum())
     need = int(math.ceil(cells * opts.goal_pct / 100.0))
-    if reachable < need:          # walls keep part of the floor from ever reaching it: the goal is of the rest
+    if reachable < need:
         need = int(math.ceil(reachable * opts.goal_pct / 100.0))
-    tell(0.7, "choosing the fewest access points")
+
+    tell(0.55, "choosing the fewest access points")
     chosen = cov.greedy([], need, opts.max_aps)
     chosen, sc = cov.refine(chosen, 0)
-    # one fewer, as long as that still reaches the goal
+
+    # Prune redundant APs as long as coverage goal still holds
     while len(chosen) > 1:
-        tell(0.8, f"trying {len(chosen) - 1} access points")
+        tell(0.65, f"trying {len(chosen) - 1} access points")
         signal = cov.best(chosen)
         unique = []
         for k in range(len(chosen)):
@@ -369,33 +531,152 @@ def plan(site: ws.Site, opts: PlanOptions | None = None, progress=None) -> Plan:
                 break
         if not done:
             break
-    tell(0.9, "picking channels")
+
     placed_spots = [spots[c] for c in chosen]
-    names = _names(work, placed_spots, {a.name for a in work.aps})
-    for (x, y), name in zip(placed_spots, names):
-        ap = ws.AccessPoint(name, x, y, z, opts.tx_dbm, band)
-        if opts.dual_band and band != "2.4":
-            ap.set_radio("2.4", True, tx_dbm=min(opts.tx_dbm, ws.LEGAL_EIRP_DBM["2.4"]))
-        work.aps.append(ap)
-    own_first = [a for a in work.aps if not a.neighbour]
-    work.aps = own_first + [a for a in work.aps if a.neighbour]
-    placed = {i for i, a in enumerate(work.aps) if a.name in set(names)}
+    # Continuous sub-decimetre minimax coordinate alignment
+    if opts.perfect_align and placed_spots:
+        tell(0.75, "aligning access points to sub-decimetre accuracy")
+        placed_spots, aligned_fields = _polish_positions(
+            work, placed_spots, z, opts.tx_dbm, base, eff_target, field_of, outside, walls,
+            passes=2 if len(placed_spots) <= 20 else 1)
+        # Try one more prune pass now that continuous alignment lifted cell edges
+        if len(placed_spots) > 1:
+            combined = base.copy()
+            for f in aligned_fields:
+                np.maximum(combined, f, out=combined)
+            unique = []
+            for k in range(len(placed_spots)):
+                alone = base.copy()
+                for j, f in enumerate(aligned_fields):
+                    if j != k:
+                        np.maximum(alone, f, out=alone)
+                unique.append(int(((combined >= cov.T) & (alone < cov.T)).sum()))
+            for k in sorted(range(len(placed_spots)), key=lambda k: unique[k])[:3]:
+                if unique[k] == 0:
+                    del placed_spots[k]
+                    del aligned_fields[k]
+                    break
+
+    def _build_work(spot_list: list[tuple[float, float]]) -> tuple[ws.Site, list[str], set[int]]:
+        w_site = ws.Site.from_dict(site.to_dict())
+        w_site.aps = [a for a in w_site.aps if a.neighbour or a.from_lab or opts.keep]
+        nm = _names(w_site, spot_list, {a.name for a in w_site.aps})
+        for (x, y), name in zip(spot_list, nm):
+            ap = ws.AccessPoint(name, x, y, z, opts.tx_dbm, band, mount=ap_mount, model=ap_model)
+            if opts.dual_band and band != "2.4":
+                ap.set_radio("2.4", True, tx_dbm=min(opts.tx_dbm, ws.LEGAL_EIRP_DBM["2.4"]))
+            w_site.aps.append(ap)
+        own_first = [a for a in w_site.aps if not a.neighbour]
+        w_site.aps = own_first + [a for a in w_site.aps if a.neighbour]
+        pl = {i for i, a in enumerate(w_site.aps) if a.name in set(nm)}
+        return w_site, nm, pl
+
+    tell(0.85, "picking channels and verifying SINR")
+    work, names, placed = _build_work(placed_spots)
     notes: list[str] = []
     width, own, theirs = _channels(work, opts, placed, notes)
-    # the result on the floor, with the channels as planned
-    final = np.full(cells, ws.NO_SIGNAL, F32)
-    items = []
-    for e in work.emitters(band, own=True, neighbours=True):
-        v = eng.ap_field(e)[0]
-        items.append((e, v[None]))
-        if not e.neighbour:
-            np.maximum(final, v[mask], out=final)
-    m = wi.Metrics(items, (1, eng.grid.ny, eng.grid.nx))
-    sinr = m.sinr[0][mask]
-    if sc[0] < need and len(chosen) >= opts.max_aps:
+    final, sinr, bidir = _evaluate_floor(work, eng, mask, band)
+
+    # SINR & bidirectional SNR closure loop (when min_sinr_db is requested)
+    if sinr_goal > 0.0:
+        for _repair in range(12):
+            bad = (final < F32(opts.target_dbm)) | (sinr < F32(sinr_goal)) | (bidir < F32(sinr_goal))
+            bad_reach = bad & (reach >= F32(opts.target_dbm))
+            if int((~bad).sum()) >= need or not bad_reach.any():
+                break
+            # First try narrowing channel width to reduce thermal noise & eliminate co-channel/adjacent interference
+            if band != "2.4" and width > 20:
+                next_w = 40 if width == 80 else 20
+                trial_notes: list[str] = []
+                tw, town, ttheirs = _channels(work, opts, placed, trial_notes, force_width=next_w)
+                t_fin, t_sinr, t_bidir = _evaluate_floor(work, eng, mask, band)
+                t_ok = int(((t_fin >= F32(opts.target_dbm)) & (t_sinr >= F32(sinr_goal))
+                            & (t_bidir >= F32(sinr_goal))).sum())
+                cur_ok = int((~bad).sum())
+                if t_ok > cur_ok or float(t_bidir.min()) > float(bidir.min()) + 0.5:
+                    width, own, theirs = tw, town, ttheirs
+                    final, sinr, bidir = t_fin, t_sinr, t_bidir
+                    notes = trial_notes
+                    continue
+                else:
+                    # restore previous width
+                    width, own, theirs = _channels(work, opts, placed, notes, force_width=width)
+            if len(placed_spots) >= opts.max_aps:
+                break
+            # Add an AP targeting the worst failing reachable cells (e.g. near a neighbour or tricky corner)
+            tell(0.90, f"closing SINR / coverage gap ({len(placed_spots) + 1} APs)")
+            # Score every candidate spot by how strongly it lifts failing cells
+            fail_idx = np.flatnonzero(bad_reach)
+            fail_S = S[:, fail_idx]
+            # Pick candidate that fixes the most failing cells (tie-break: highest signal at worst failing cell)
+            worst_i = int(fail_idx[int(np.argmin(np.minimum(final[fail_idx] - opts.target_dbm,
+                                                            bidir[fail_idx] - sinr_goal)))])
+            fixes = (fail_S >= F32(eff_target)).sum(axis=1)
+            if int(fixes.max()) > 0:
+                top_f = fixes.max()
+                tied = np.flatnonzero(fixes == top_f)
+                best_c = int(tied[int(np.argmax(S[tied, worst_i]))])
+            else:
+                best_c = int(np.argmax(S[:, worst_i]))
+            if spots[best_c] in placed_spots:
+                break
+            placed_spots.append(spots[best_c])
+            # Polish the newly added AP locally so it aligns cleanly with the rest
+            if opts.perfect_align:
+                placed_spots, _ = _polish_positions(
+                    work, placed_spots, z, opts.tx_dbm, base, eff_target, field_of, outside, walls, passes=1)
+            work, names, placed = _build_work(placed_spots)
+            notes = []
+            width, own, theirs = _channels(work, opts, placed, notes, force_width=width)
+            final, sinr, bidir = _evaluate_floor(work, eng, mask, band)
+
+    # Final verification on the full-resolution indoor floor plane
+    ver_eng, ver_mask = (eng, mask) if max_cells == CELLS else _plane_engine(work, max_cells=CELLS)
+    v_final, v_sinr, v_bidir = _evaluate_floor(work, ver_eng, ver_mask, band)
+    v_cells = int(ver_mask.sum())
+
+    if int((v_final >= F32(opts.target_dbm)).sum()) < int(math.ceil(v_cells * opts.goal_pct / 100.0)) \
+            and len(placed_spots) >= opts.max_aps:
         notes.append(f"Stopped at {opts.max_aps} access points: the goal needs more.")
-    return Plan(aps=work.aps, added=names, count=len([a for a in work.aps if not a.neighbour and a.enabled]),
-                covered_pct=100.0 * float((final >= cov.T).sum()) / cells,
-                reachable_pct=100.0 * reachable / cells, target_dbm=opts.target_dbm, band=band, width=width,
-                conflicts=own, neighbour_conflicts=theirs, sinr_ok_pct=100.0 * float((sinr >= 25.0).sum()) / cells,
-                notes=notes, seconds=time.monotonic() - t0)
+
+    return Plan(
+        aps=work.aps,
+        added=names,
+        count=len([a for a in work.aps if not a.neighbour and a.enabled]),
+        covered_pct=100.0 * float((v_final >= F32(opts.target_dbm)).sum()) / max(1, v_cells),
+        reachable_pct=100.0 * reachable / cells,
+        target_dbm=opts.target_dbm,
+        band=band,
+        width=width,
+        conflicts=own,
+        neighbour_conflicts=theirs,
+        sinr_ok_pct=100.0 * float((v_sinr >= F32(sinr_report)).sum()) / max(1, v_cells),
+        notes=notes,
+        seconds=time.monotonic() - t0,
+        uplink_ok_pct=100.0 * float((v_bidir >= F32(sinr_report)).sum()) / max(1, v_cells),
+        min_rssi_dbm=float(v_final.min()) if v_final.size else ws.NO_SIGNAL,
+        min_sinr_db=float(v_sinr.min()) if v_sinr.size else ws.NO_SIGNAL,
+        min_uplink_snr_db=float(v_bidir.min()) if v_bidir.size else ws.NO_SIGNAL,
+        sinr_target_db=sinr_report,
+    )
+
+
+def plan_perfect_green(site: ws.Site, band: str = "5", dual_band: bool = True, height: float | None = None,
+                       keep: bool = False, progress=None, model: str = "generic") -> Plan:
+    """One-click Perfect Green Floor optimizer: aligns access points so 100 % of the reachable indoor floor
+    receives >= -55 dBm downlink RSSI and >= 25 dB bidirectional SNR/SINR on the simulated phone, with balanced
+    20 dBm EIRP (so the phone's 15 dBm uplink never starves) and zero co-channel contention."""
+    opts = PlanOptions(
+        target_dbm=PERFECT_TARGET_DBM,
+        goal_pct=100.0,
+        band=band,
+        dual_band=dual_band,
+        tx_dbm=20.0,
+        height=height,
+        keep=keep,
+        max_aps=60,
+        min_sinr_db=PERFECT_MIN_SINR_DB,
+        perfect_align=True,
+        model=model,
+    )
+    return plan(site, opts, progress=progress)

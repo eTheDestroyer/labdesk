@@ -36,6 +36,43 @@ FORMATS_READ = ("labdesk-room", "labdesk-site")
 BANDS = ("2.4", "5", "6")
 BAND_MHZ = {"2.4": 2437.0, "5": 5500.0, "6": 6185.0}       # channel 6, channel 100, mid 6 GHz (5945-6425 in Israel)
 BAND_TITLES = {"2.4": "2.4 GHz", "5": "5 GHz", "6": "6 GHz"}
+C_MPS = 299_792_458.0                                       # exact SI speed of light (m/s)
+FSPL_CONST = 20.0 * math.log10(4.0 * math.pi * 1e6 / C_MPS) # exact Friis constant at 1 m, MHz (-27.55447 dB)
+PHYSICS_MODES = {
+    "full": "Full RF (Fresnel + diffraction + 3D antenna)",
+    "simple": "Simple straight-line (legacy)",
+}
+ANTENNA_MOUNTS = {
+    "ceiling": "Ceiling AP (hemisphere)",
+    "omni": "Desk / Dipole (omni)",
+    "isotropic": "Isotropic (ideal)",
+}
+
+
+@dataclass(frozen=True)
+class ApModel:
+    """Real enterprise AP hardware preset: mounting style, optional sprite image and datasheet summary."""
+    title: str
+    vendor: str
+    mount: str = "ceiling"
+    default_z: float | None = None    # None = ceiling - 0.3 m; e.g. 1.2 m for wall-plate APs
+    image: str = ""                   # PNG file under labdesk_app/ui/ap_models/ ("" = vector glyph)
+    note: str = ""
+
+
+AP_MODELS: dict[str, ApModel] = {
+    "generic": ApModel("Generic AP", "Generic", "ceiling", None, "", "Standard Wi-Fi 6 access point"),
+    "ruckus_h350": ApModel("Ruckus H350 (Wall-Plate)", "Ruckus", "omni", 1.2, "ruckus_h350.png",
+                           "Wi-Fi 6 wall-plate AP · 2×2 · 2.4 + 5 GHz · bottom switch ports"),
+    "ruckus_r650": ApModel("Ruckus R650 (Ceiling)", "Ruckus", "ceiling", None, "ruckus_r650.png",
+                           "Wi-Fi 6 ceiling AP · 4×4 5 GHz + 2×2 2.4 GHz"),
+    "meraki_mr46": ApModel("Cisco Meraki MR46", "Cisco Meraki", "ceiling", None, "meraki_mr46.png",
+                           "Wi-Fi 6 enterprise ceiling AP · 4×4 · 2.4 + 5 GHz"),
+    "meraki_mr36": ApModel("Cisco Meraki MR36", "Cisco Meraki", "ceiling", None, "meraki_mr46.png",
+                           "Wi-Fi 6 compact ceiling AP · 2×2 · 2.4 + 5 GHz"),
+    "unifi_u6_pro": ApModel("Ubiquiti UniFi U6 Pro", "Ubiquiti", "ceiling", None, "unifi_u6_pro.png",
+                            "Wi-Fi 6 ceiling disc AP · 4×4 5 GHz + 2×2 2.4 GHz"),
+}
 # Israel, Ministry of Communications (wireless-regdb IL): most EIRP allowed.  5 GHz: 23 dBm on channels 36-48,
 # 20 / 27 dBm with DFS on 52-64 / 100-140; the figure here is the band's best case.  6 GHz: indoor only.
 LEGAL_EIRP_DBM = {"2.4": 20.0, "5": 27.0, "6": 23.0}
@@ -49,6 +86,93 @@ def bi(band: str) -> int:
     return BANDS.index(band) if band in BANDS else 1
 
 
+def emitter_freq_mhz(ap) -> float:
+    """Exact centre frequency (MHz) of an access point or emitter's active channel, falling back to BAND_MHZ."""
+    band = getattr(ap, "band", "5")
+    ch = getattr(ap, "channel", 0)
+    if ch and wc.is_channel(band, ch):
+        w = getattr(ap, "width", 0)
+        w = w if w in wc.WIDTHS.get(band, ()) else wc.DEFAULT_WIDTH.get(band, 20)
+        return wc.centre_mhz(band, ch, wc.fit_width(band, ch, w))
+    return BAND_MHZ.get(band, BAND_MHZ["5"])
+
+
+def wavelength_m(freq_mhz: float) -> float:
+    """Free-space wavelength (m) at ``freq_mhz``."""
+    return C_MPS / (max(freq_mhz, 1.0) * 1e6)
+
+
+def antenna_gain_db(mount: str, dz: float, dist: float) -> float:
+    """Relative 3D elevation gain (dB, peak 0 dB) of an AP antenna at elevation ``arcsin(dz / dist)``.
+    ``dz = receiver_z - ap_z`` (negative = receiver below the AP)."""
+    if mount == "isotropic" or dist <= 1e-6:
+        return 0.0
+    s = clamp(dz / dist, -1.0, 1.0)
+    if mount == "omni":                                       # half-wave vertical dipole, indoor cross-pol floor -12 dB
+        c = math.sqrt(max(0.0, 1.0 - s * s))
+        if c < 1e-4:
+            return -12.0
+        e = abs(math.cos(0.5 * math.pi * s)) / c
+        return max(-12.0, 20.0 * math.log10(max(e, 1e-4)))
+    # "ceiling" (default): enterprise ceiling-mount hemispherical downtilt AP
+    # 0 dB straight below, -1.5 dB at horizon, smooth front-to-back rolloff to -8 dB straight up into the slab
+    if s <= 0.0:
+        u = 1.0 + s
+        return -1.5 * u * u
+    return -1.5 - 6.5 * s
+
+
+def oblique_loss_db(loss0: float, eps_r: float, cos_theta: float) -> float:
+    """ITU-R P.2040-3 oblique-incidence slab loss (dB) from normal-incidence loss ``loss0`` (dB), real relative
+    permittivity ``eps_r`` and ``cos(theta) = |u . n|``.  Equals ``loss0`` exactly at normal incidence."""
+    if loss0 <= 0.0 or eps_r <= 1.001 or cos_theta >= 0.999999:
+        return loss0
+    c = max(cos_theta, 0.20)                                  # diffuse scattering caps grazing angle near 78.5 deg
+    sin2 = 1.0 - c * c
+    cos_t = math.sqrt(max(1e-6, 1.0 - sin2 / eps_r))          # Snell's law inside slab
+    g = math.sqrt(max(1e-6, eps_r - sin2))
+    r_te = (c - g) / (c + g)
+    r_tm = (eps_r * c - g) / (eps_r * c + g)
+    R_te, R_tm = r_te * r_te, r_tm * r_tm
+    T_th = 0.5 * ((1.0 - R_te) / (1.0 + R_te) + (1.0 - R_tm) / (1.0 + R_tm))
+    sq = math.sqrt(eps_r)
+    r0 = (1.0 - sq) / (1.0 + sq)
+    R0 = r0 * r0
+    T0 = (1.0 - R0) / (1.0 + R0)
+    l_refl0 = -10.0 * math.log10(max(T0, 1e-6))
+    dl_fresnel = max(0.0, -10.0 * math.log10(max(T_th / max(T0, 1e-6), 1e-6)))
+    l_abs0 = max(0.0, loss0 - l_refl0)
+    excess = l_abs0 * (1.0 / cos_t - 1.0) + dl_fresnel
+    return loss0 + min(excess, min(12.0, 0.75 * loss0))
+
+
+def knife_edge_db(delta_d: float, lam: float) -> float:
+    """ITU-R P.526-15 single knife-edge diffraction loss (dB) for excess path length ``delta_d`` >= 0 (m)
+    at wavelength ``lam`` (m)."""
+    nu = math.sqrt(max(0.0, 4.0 * delta_d / max(lam, 1e-6)))
+    v = nu - 0.1
+    return 6.9 + 20.0 * math.log10(math.sqrt(v * v + 1.0) + v)
+
+
+def _excess_path(a: tuple, q: tuple, b: tuple, dist: float) -> tuple[float, float]:
+    """(d_diff, delta_d) for path a -> q -> b without catastrophic cancellation when q is near the ray."""
+    u1x, u1y, u1z = q[0] - a[0], q[1] - a[1], q[2] - a[2]
+    u2x, u2y, u2z = b[0] - q[0], b[1] - q[1], b[2] - q[2]
+    d1 = math.sqrt(u1x * u1x + u1y * u1y + u1z * u1z)
+    d2 = math.sqrt(u2x * u2x + u2y * u2y + u2z * u2z)
+    d_diff = d1 + d2
+    dot = u1x * u2x + u1y * u2y + u1z * u2z
+    denom = max(d_diff + dist, 1e-12)
+    if dot >= 0.0:
+        cx = u1y * u2z - u1z * u2y
+        cy = u1z * u2x - u1x * u2z
+        cz = u1x * u2y - u1y * u2x
+        dd = 2.0 * (cx * cx + cy * cy + cz * cz) / (denom * max(d1 * d2 + dot, 1e-12))
+    else:
+        dd = 2.0 * (d1 * d2 - dot) / denom
+    return d_diff, max(0.0, dd)
+
+
 @dataclass(frozen=True)
 class Material:
     title: str
@@ -56,40 +180,41 @@ class Material:
     loss: tuple                  # dB at 2.4, 5, 6 GHz, straight through
     thickness_m: float = 0.12    # for drawing only
     confidence: str = "estimate"
+    eps_r: float = 4.0           # real relative permittivity (ITU-R P.2040-3 Table 3); 1.0 = conductive shield
 
 
 # Walls.  The first six are version 1's (their 2.4 / 5 GHz values unchanged; 6 GHz = 5 GHz + 10 %).
 MATERIALS: dict[str, Material] = {
-    "drywall": Material("Drywall", "גבס", (3.0, 4.0, 4.4)),
-    "glass": Material("Glass", "זכוכית", (2.0, 3.0, 3.3)),
-    "wood": Material("Wood", "עץ", (4.0, 5.0, 5.5)),
-    "brick": Material("Brick", "לבנים", (8.0, 12.0, 13.2)),
-    "concrete": Material("Concrete", "בטון", (12.0, 18.0, 19.8)),
-    "metal": Material("Metal sheet", "פח", (20.0, 26.0, 28.6)),
-    "gypsum_single": Material("Gypsum partition, single", "קיר גבס יחיד", (3.1, 3.0, 2.0), 0.10, "derived"),
-    "gypsum_double": Material("Gypsum partition, double", "קיר גבס כפול", (3.3, 4.8, 4.5), 0.125, "derived"),
-    "block_10": Material("Hollow block 10 cm, plastered", "בלוק 10 מטויח", (9.0, 12.0, 13.0), 0.13, "derived"),
-    "block_20": Material("Hollow block 20 cm, plastered", "בלוק 20 מטויח", (12.0, 16.0, 17.0), 0.23, "measured"),
-    "silicate_10": Material("Silicate block 10 cm", "בלוק סיליקט 10", (5.4, 8.6, 9.6), 0.12),
-    "silicate_20": Material("Silicate block 20 cm", "בלוק סיליקט 20", (9.8, 16.1, 17.8), 0.22),
-    "ytong_10": Material("Ytong (AAC) 10 cm", "איטונג 10", (1.9, 3.3, 3.9), 0.11),
-    "ytong_20": Material("Ytong (AAC) 20 cm", "איטונג 20", (3.0, 5.7, 6.3), 0.21),
+    "drywall": Material("Drywall", "גבס", (3.0, 4.0, 4.4), 0.12, "estimate", 2.94),
+    "glass": Material("Glass", "זכוכית", (2.0, 3.0, 3.3), 0.12, "estimate", 6.27),
+    "wood": Material("Wood", "עץ", (4.0, 5.0, 5.5), 0.12, "estimate", 1.99),
+    "brick": Material("Brick", "לבנים", (8.0, 12.0, 13.2), 0.12, "estimate", 3.75),
+    "concrete": Material("Concrete", "בטון", (12.0, 18.0, 19.8), 0.12, "estimate", 5.31),
+    "metal": Material("Metal sheet", "פח", (20.0, 26.0, 28.6), 0.12, "estimate", 1.0),
+    "gypsum_single": Material("Gypsum partition, single", "קיר גבס יחיד", (3.1, 3.0, 2.0), 0.10, "derived", 2.94),
+    "gypsum_double": Material("Gypsum partition, double", "קיר גבס כפול", (3.3, 4.8, 4.5), 0.125, "derived", 2.94),
+    "block_10": Material("Hollow block 10 cm, plastered", "בלוק 10 מטויח", (9.0, 12.0, 13.0), 0.13, "derived", 3.75),
+    "block_20": Material("Hollow block 20 cm, plastered", "בלוק 20 מטויח", (12.0, 16.0, 17.0), 0.23, "measured", 3.75),
+    "silicate_10": Material("Silicate block 10 cm", "בלוק סיליקט 10", (5.4, 8.6, 9.6), 0.12, "estimate", 3.75),
+    "silicate_20": Material("Silicate block 20 cm", "בלוק סיליקט 20", (9.8, 16.1, 17.8), 0.22, "estimate", 3.75),
+    "ytong_10": Material("Ytong (AAC) 10 cm", "איטונג 10", (1.9, 3.3, 3.9), 0.11, "estimate", 2.3),
+    "ytong_20": Material("Ytong (AAC) 20 cm", "איטונג 20", (3.0, 5.7, 6.3), 0.21, "estimate", 2.3),
     "brick_bauhaus": Material("Plastered brick 25 cm (1930s)", "לבנים מטויחות 25 (באוהאוס)", (9.9, 13.0, 13.3),
-                              0.29, "derived"),
-    "concrete_15": Material("Reinforced concrete 15 cm", "בטון מזוין 15", (14.4, 24.7, 27.1), 0.18, "derived"),
-    "concrete_20": Material("Reinforced concrete 20 cm", "בטון מזוין 20", (17.7, 30.9, 34.0), 0.23, "derived"),
-    "concrete_25": Material("Reinforced concrete 25 cm", "בטון מזוין 25", (21.0, 37.1, 40.8), 0.28, "derived"),
-    "mamad_20": Material("Mamad wall, inner (RC 20 cm)", "קיר ממ\"ד פנימי 20", (18.7, 31.9, 35.0), 0.23, "derived"),
-    "mamad_25": Material("Mamad wall, outer (RC 25 cm)", "קיר ממ\"ד חיצוני 25", (22.0, 38.1, 41.8), 0.28, "derived"),
-    "mamad_30": Material("Mamad / mamak wall 30 cm", "קיר ממ\"ד / ממ\"ק 30", (25.3, 44.3, 48.6), 0.33, "derived"),
-    "shelter_40": Material("Shelter wall, RC 40 cm", "קיר מקלט 40", (31.9, 56.6, 62.3), 0.43, "derived"),
-    "stone_block": Material("Jerusalem stone on block 20", "אבן ירושלמית על בלוק", (14.2, 20.3, 22.3), 0.31, "derived"),
-    "stone_rc": Material("Jerusalem stone on concrete 20", "אבן ירושלמית על בטון", (19.8, 35.1, 38.7), 0.31, "derived"),
-    "sandwich_panel": Material("Sandwich panel (steel skins)", "פאנל מבודד", (30.0, 35.0, 35.0), 0.10),
-    "corrugated_steel": Material("Corrugated steel sheet", "פח גלי", (25.0, 30.0, 30.0), 0.02),
-    "glass_double": Material("Double glazing (uncoated)", "זיגוג כפול", (2.0, 4.8, 5.1), 0.05, "derived"),
-    "glass_low_e": Material("Low-E coated glazing", "זיגוג Low-E", (25.0, 28.0, 30.0), 0.05, "measured"),
-    "curtain_wall": Material("Curtain wall, coated glass", "קיר מסך", (30.0, 32.0, 34.0), 0.08, "measured"),
+                              0.29, "derived", 3.75),
+    "concrete_15": Material("Reinforced concrete 15 cm", "בטון מזוין 15", (14.4, 24.7, 27.1), 0.18, "derived", 5.31),
+    "concrete_20": Material("Reinforced concrete 20 cm", "בטון מזוין 20", (17.7, 30.9, 34.0), 0.23, "derived", 5.31),
+    "concrete_25": Material("Reinforced concrete 25 cm", "בטון מזוין 25", (21.0, 37.1, 40.8), 0.28, "derived", 5.31),
+    "mamad_20": Material("Mamad wall, inner (RC 20 cm)", "קיר ממ\"ד פנימי 20", (18.7, 31.9, 35.0), 0.23, "derived", 5.31),
+    "mamad_25": Material("Mamad wall, outer (RC 25 cm)", "קיר ממ\"ד חיצוני 25", (22.0, 38.1, 41.8), 0.28, "derived", 5.31),
+    "mamad_30": Material("Mamad / mamak wall 30 cm", "קיר ממ\"ד / ממ\"ק 30", (25.3, 44.3, 48.6), 0.33, "derived", 5.31),
+    "shelter_40": Material("Shelter wall, RC 40 cm", "קיר מקלט 40", (31.9, 56.6, 62.3), 0.43, "derived", 5.31),
+    "stone_block": Material("Jerusalem stone on block 20", "אבן ירושלמית על בלוק", (14.2, 20.3, 22.3), 0.31, "derived", 5.31),
+    "stone_rc": Material("Jerusalem stone on concrete 20", "אבן ירושלמית על בטון", (19.8, 35.1, 38.7), 0.31, "derived", 5.31),
+    "sandwich_panel": Material("Sandwich panel (steel skins)", "פאנל מבודד", (30.0, 35.0, 35.0), 0.10, "estimate", 1.0),
+    "corrugated_steel": Material("Corrugated steel sheet", "פח גלי", (25.0, 30.0, 30.0), 0.02, "estimate", 1.0),
+    "glass_double": Material("Double glazing (uncoated)", "זיגוג כפול", (2.0, 4.8, 5.1), 0.05, "derived", 6.27),
+    "glass_low_e": Material("Low-E coated glazing", "זיגוג Low-E", (25.0, 28.0, 30.0), 0.05, "measured", 1.0),
+    "curtain_wall": Material("Curtain wall, coated glass", "קיר מסך", (30.0, 32.0, 34.0), 0.08, "measured", 1.0),
 }
 V1_MATERIALS = ("drywall", "glass", "wood", "brick", "concrete", "metal")
 
@@ -101,22 +226,23 @@ class Fill:
     loss: tuple                  # dB at 2.4, 5, 6 GHz through the closed opening
     where: str = "door"          # "door", "window" or "both": where the panel offers it
     confidence: str = "estimate"
+    eps_r: float = 1.99          # real relative permittivity (ITU-R P.2040-3)
 
 
 FILLS: dict[str, Fill] = {
-    "wood_door": Fill("Wooden door", "דלת עץ", (3.0, 4.0, 4.4)),               # version 1's closed door
-    "none": Fill("No door (passage)", "מעבר פתוח", (0.0, 0.0, 0.0)),
-    "door_hollow": Fill("Hollow-core door", "דלת חלולה", (1.7, 2.7, 2.9), "door", "derived"),
-    "door_solid": Fill("Solid wooden door", "דלת עץ מלאה", (3.5, 4.5, 5.8), "door", "measured"),
-    "door_steel": Fill("Steel entry door (pladelet)", "פלדלת", (35.0, 38.0, 40.0)),
-    "blast_door": Fill("Mamad blast door", "דלת הדף ממ\"ד", (43.0, 43.0, 43.0), "door", "derived"),
-    "glass": Fill("Plain glass", "זכוכית", (1.9, 3.3, 3.0), "both", "measured"),
-    "double_glazing": Fill("Double glazing", "זיגוג כפול", (2.0, 4.8, 5.1), "both", "derived"),
-    "low_e": Fill("Low-E double glazing", "זיגוג Low-E", (25.0, 28.0, 30.0), "both", "measured"),
-    "curtain_wall": Fill("Curtain wall glass", "קיר מסך", (30.0, 32.0, 34.0), "window", "measured"),
-    "blast_window": Fill("Mamad steel window, closed", "חלון הדף סגור", (38.0, 40.0, 40.0), "window"),
+    "wood_door": Fill("Wooden door", "דלת עץ", (3.0, 4.0, 4.4), "door", "estimate", 1.99),  # version 1's closed door
+    "none": Fill("No door (passage)", "מעבר פתוח", (0.0, 0.0, 0.0), "door", "estimate", 1.0),
+    "door_hollow": Fill("Hollow-core door", "דלת חלולה", (1.7, 2.7, 2.9), "door", "derived", 1.99),
+    "door_solid": Fill("Solid wooden door", "דלת עץ מלאה", (3.5, 4.5, 5.8), "door", "measured", 1.99),
+    "door_steel": Fill("Steel entry door (pladelet)", "פלדלת", (35.0, 38.0, 40.0), "door", "estimate", 1.0),
+    "blast_door": Fill("Mamad blast door", "דלת הדף ממ\"ד", (43.0, 43.0, 43.0), "door", "derived", 1.0),
+    "glass": Fill("Plain glass", "זכוכית", (1.9, 3.3, 3.0), "both", "measured", 6.27),
+    "double_glazing": Fill("Double glazing", "זיגוג כפול", (2.0, 4.8, 5.1), "both", "derived", 6.27),
+    "low_e": Fill("Low-E double glazing", "זיגוג Low-E", (25.0, 28.0, 30.0), "both", "measured", 1.0),
+    "curtain_wall": Fill("Curtain wall glass", "קיר מסך", (30.0, 32.0, 34.0), "window", "measured", 1.0),
+    "blast_window": Fill("Mamad steel window, closed", "חלון הדף סגור", (38.0, 40.0, 40.0), "window", "estimate", 1.0),
     "mamad_glazing": Fill("Mamad window, steel leaf open", "חלון ממ\"ד, כנף פלדה פתוחה", (4.3, 2.6, 4.0), "window",
-                          "derived"),
+                          "derived", 6.27),
 }
 # roller shutter (trisim) in front of an opening: added to the opening's loss
 SHUTTERS: dict[str, Fill] = {
@@ -293,6 +419,12 @@ class Opening:
         """dB at (2.4, 5, 6 GHz) for a straight line through the opening."""
         fill = (0.0, 0.0, 0.0) if self.open else scaled(FILLS[self.fill].loss, self.loss_db)
         return tuple(f + s for f, s in zip(fill, SHUTTERS[self.shutter].loss))
+
+    def eps_r(self) -> float:
+        """Real relative permittivity of the opening (1.0 when open or metallic shutter/leaf)."""
+        if self.open or self.shutter != "none":
+            return 1.0
+        return FILLS[self.fill].eps_r
 
     def title(self) -> str:
         if self.kind == "door":
@@ -532,6 +664,7 @@ class Emitter:
     width: int
     neighbour: bool = False       # someone else's network: interferes, never serves
     index: int = -1               # into Site.aps
+    mount: str = "ceiling"        # antenna pattern: ANTENNA_MOUNTS
 
     @property
     def centre_mhz(self) -> float:
@@ -558,6 +691,9 @@ class AccessPoint:
     more: list[Radio] = field(default_factory=list)
     neighbour: bool = False       # a neighbour's network: it interferes, it never serves your devices
     extra: dict = field(default_factory=dict, compare=False, repr=False)
+    mount: str = "ceiling"        # antenna pattern: ANTENNA_MOUNTS
+    model: str = "generic"        # hardware model preset: AP_MODELS
+    image: str = ""               # optional custom local PNG/JPG image path override
 
     def over_limit(self) -> bool:
         """True when the EIRP of a radio is above what Israel allows in its band."""
@@ -619,18 +755,28 @@ class AccessPoint:
             out["radios"] = [r.to_dict() for r in self.more]
         if self.neighbour:
             out["neighbour"] = True
+        if self.mount != "ceiling":
+            out["mount"] = self.mount
+        if self.model != "generic":
+            out["model"] = self.model
+        if self.image:
+            out["image"] = self.image
         return out
 
     @classmethod
     def from_dict(cls, d: dict) -> AccessPoint:
         more = [Radio.from_dict(r) for r in d.get("radios") or [] if isinstance(r, dict)]
+        mount = d.get("mount") if d.get("mount") in ANTENNA_MOUNTS else "ceiling"
+        model = d.get("model") if d.get("model") in AP_MODELS else "generic"
+        image = str(d.get("image") or "")
         return cls(str(d.get("name") or "AP"), _num(d.get("x"), 0.0), _num(d.get("y"), 0.0), _num(d.get("z"), 2.6),
                    clamp(_num(d.get("tx_dbm"), 20.0), 0.0, 36.0), d.get("band") if d.get("band") in BAND_MHZ else "5",
                    bool(d.get("enabled", True)), bool(d.get("from_lab", False)), _int(d.get("channel")),
-                   _int(d.get("width")), more, bool(d.get("neighbour", False)), _extra(d, _AP_KEYS))
+                   _int(d.get("width")), more, bool(d.get("neighbour", False)), _extra(d, _AP_KEYS), mount, model, image)
 
 
-_AP_KEYS = {"name", "x", "y", "z", "tx_dbm", "band", "enabled", "from_lab", "channel", "width", "radios", "neighbour"}
+_AP_KEYS = {"name", "x", "y", "z", "tx_dbm", "band", "enabled", "from_lab", "channel", "width", "radios", "neighbour",
+            "mount", "model", "image"}
 
 
 @dataclass
@@ -680,6 +826,7 @@ class Hole:
     z1: float
     loss: tuple                       # dB at 2.4, 5, 6 GHz
     opening: Opening
+    eps_r: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -702,10 +849,13 @@ class Wall:
     thickness: float = 0.12
     index: int = -1                   # into Site.partitions
     name: str = ""
+    eps_r: float = 4.0
+    free_b0: bool = False             # True when b0 ends in open air (not on box edge or T-junction)
+    free_b1: bool = False             # True when b1 ends in open air
 
 
 _SITE_KEYS = {"width", "depth", "height", "clutter", "slice_z", "partitions", "aps", "obstacles", "format", "version",
-              "meta", "labels", "name", "source", "north_deg"}
+              "meta", "labels", "name", "source", "north_deg", "physics"}
 
 
 @dataclass
@@ -723,19 +873,23 @@ class Site:
     # license}, assumptions [...], notes, ...  Kept as given (any JSON) and written back.
     meta: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict, compare=False, repr=False)
+    physics: str = "full"         # "full" (Fresnel + diffraction + 3D antenna) or "simple" (legacy straight-line)
 
     # ------------------------------------------------------------------ persistence
     def uses_v2(self) -> bool:
         return bool(self.labels or self.meta or self.clutter not in ("open", "light", "dense")
+                    or self.physics != "full"
                     or not all(p.is_v1() for p in self.partitions)
                     or any(o.z0 or o.kind not in V1_KINDS for o in self.obstacles)
                     or any(a.band not in ("2.4", "5") or a.channel or a.width or a.more or a.neighbour or a.extra
-                           for a in self.aps))
+                           or a.mount != "ceiling" or a.model != "generic" or a.image for a in self.aps))
 
     def to_dict(self) -> dict:
         out = {**self.extra, "width": self.width, "depth": self.depth, "height": self.height, "clutter": self.clutter,
                "slice_z": self.slice_z, "partitions": [p.to_dict() for p in self.partitions],
                "aps": [a.to_dict() for a in self.aps], "obstacles": [o.to_dict() for o in self.obstacles]}
+        if self.physics != "full":
+            out["physics"] = self.physics
         if self.uses_v2():
             out = {"format": FORMAT, "version": VERSION, **({"meta": self.meta} if self.meta else {}), **out}
             if self.labels:
@@ -749,6 +903,7 @@ class Site:
                 clamp(_num(d.get("depth"), 8.0), MIN_SIDE, MAX_SIDE),
                 clamp(_num(d.get("height"), 3.0), MIN_HEIGHT, MAX_HEIGHT))
         s.clutter = d.get("clutter") if d.get("clutter") in CLUTTER else "light"
+        s.physics = d.get("physics") if d.get("physics") in PHYSICS_MODES else "full"
         s.partitions = [Partition.from_dict(p) for p in d.get("partitions") or [] if isinstance(p, dict)]
         s.aps = [AccessPoint.from_dict(a) for a in d.get("aps") or [] if isinstance(a, dict)]
         s.obstacles = [Obstacle.from_dict(o) for o in d.get("obstacles") or [] if isinstance(o, dict)]
@@ -798,7 +953,7 @@ class Site:
 
     # ------------------------------------------------------------------ geometry
     def walls(self) -> list[Wall]:
-        out = []
+        raw = []
         for idx, p in enumerate(self.partitions):
             side, run = (self.width, self.depth) if p.axis == "x" else (self.depth, self.width)
             b0, b1 = run * p.start_pct / 100.0, run * p.end_pct / 100.0
@@ -811,7 +966,7 @@ class Site:
                 z0, z1 = min(o.sill_m, self.height), min(o.sill_m + o.height_m, self.height)
                 if z1 - z0 <= 1e-6 or ow <= 1e-6:
                     continue
-                h = Hole(c - ow / 2, c + ow / 2, z0, z1, o.losses(), o)
+                h = Hole(c - ow / 2, c + ow / 2, z0, z1, o.losses(), o, o.eps_r())
                 if any(h.d0 <= q.d1 + OPENING_GAP and q.d0 <= h.d1 + OPENING_GAP and h.z0 <= q.z1 + OPENING_GAP
                        and q.z0 <= h.z1 + OPENING_GAP for q in holes):
                     continue                                    # overlaps an earlier opening: dropped
@@ -819,8 +974,30 @@ class Site:
             first = next((h for h in holes if h.opening.kind == "door"), None)
             legacy = {} if first is None else {"door": first.opening, "d0": first.d0, "d1": first.d1,
                                                "door_h": first.z1}
-            out.append(Wall(p.axis, side * p.at_pct / 100.0, b0, b1, p.material, loss=p.losses(),
-                            holes=tuple(holes), role=p.role, thickness=p.thickness, index=idx, name=p.name, **legacy))
+            raw.append((p.axis, side * p.at_pct / 100.0, b0, b1, run, p.material, p.losses(),
+                        tuple(holes), p.role, p.thickness, idx, p.name, MATERIALS[p.material].eps_r, legacy))
+
+        def _is_free(me: int, axis: str, a: float, b_end: float, run_len: float) -> bool:
+            if b_end <= 0.05 or b_end >= run_len - 0.05:
+                return False
+            px, py = (a, b_end) if axis == "x" else (b_end, a)
+            for k, r in enumerate(raw):
+                if k == me:
+                    continue
+                rax, ra, rb0, rb1 = r[0], r[1], r[2], r[3]
+                if rax == "x":
+                    if abs(px - ra) <= 0.06 and rb0 - 0.06 <= py <= rb1 + 0.06:
+                        return False
+                else:
+                    if abs(py - ra) <= 0.06 and rb0 - 0.06 <= px <= rb1 + 0.06:
+                        return False
+            return True
+
+        out = []
+        for k, (axis, a, b0, b1, run_len, mat, loss, holes, role, thick, idx, name, eps_r, legacy) in enumerate(raw):
+            out.append(Wall(axis, a, b0, b1, mat, loss=loss, holes=holes, role=role, thickness=thick, index=idx,
+                            name=name, eps_r=eps_r, free_b0=_is_free(k, axis, a, b0, run_len),
+                            free_b1=_is_free(k, axis, a, b1, run_len), **legacy))
         return out
 
     def problems(self) -> list[str]:
@@ -928,10 +1105,24 @@ class Site:
         return new
 
     # ------------------------------------------------------------------ radio
-    def crossings(self, a: tuple, b: tuple, band: str, walls: list[Wall] | None = None) -> list[tuple]:
+    def _pl_term(self, distance_m: float) -> float:
+        """Distance-dependent part of path loss (dB), continuous at 1 m."""
+        d = max(distance_m, 0.1)
+        n = CLUTTER[self.clutter][1] if d > 1.0 else 2.0
+        return 10.0 * n * math.log10(d)
+
+    def crossings(self, a: tuple, b: tuple, band: str, walls: list[Wall] | None = None,
+                  freq_mhz: float | None = None) -> list[tuple]:
         """Where the straight line a -> b passes through walls and obstacles, nearest to ``a`` first:
-        ``(point, loss_db, what)`` with ``what`` a material title, an opening's title or an obstacle's name."""
+        ``(point, loss_db, what)`` with ``what`` a material title, an opening's title or an obstacle's name.
+        In ``physics == "full"``, walls include ITU-R P.2040-3 oblique Fresnel attenuation and ITU-R P.526-15
+        knife-edge diffraction through openings and around free wall ends."""
         k = bi(band)
+        full = self.physics == "full"
+        dist = math.dist(a, b)
+        freq = freq_mhz if freq_mhz is not None else BAND_MHZ.get(band, BAND_MHZ["5"])
+        lam = wavelength_m(freq)
+        pl_dir = self._pl_term(dist) if full else 0.0
         out = []
         for w in self.walls() if walls is None else walls:
             i, j = (0, 1) if w.axis == "x" else (1, 0)
@@ -943,11 +1134,37 @@ class Site:
             if run < w.b0 or run > w.b1:
                 continue
             pt = tuple(a[m] + (b[m] - a[m]) * t for m in range(3))
+            cos_th = abs(b[i] - a[i]) / max(dist, 1e-9)
             hole = next((h for h in w.holes if h.d0 <= run <= h.d1 and h.z0 <= pt[2] <= h.z1), None)
             if hole is not None:                    # first match: holes of one wall never overlap
-                out.append((t, pt, hole.loss[k], hole.opening.title()))
+                loss = oblique_loss_db(hole.loss[k], hole.eps_r, cos_th) if full else hole.loss[k]
+                out.append((t, pt, loss, hole.opening.title()))
             else:
-                out.append((t, pt, w.loss[k], MATERIALS[w.material].title))
+                if not full:
+                    out.append((t, pt, w.loss[k], MATERIALS[w.material].title))
+                else:
+                    l_solid = oblique_loss_db(w.loss[k], w.eps_r, cos_th)
+                    trans = 10.0 ** (-l_solid / 10.0)
+                    for h in w.holes:
+                        if h.loss[k] < l_solid - 0.5:
+                            rq = clamp(run, h.d0, h.d1)
+                            zq = clamp(pt[2], h.z0, h.z1)
+                            q = (w.a, rq, zq) if w.axis == "x" else (rq, w.a, zq)
+                            d_diff, dd = _excess_path(a, q, b, dist)
+                            l_diff = h.loss[k] + knife_edge_db(dd, lam) + (self._pl_term(d_diff) - pl_dir)
+                            trans += 10.0 ** (-l_diff / 10.0)
+                    for is_free, be in ((w.free_b0, w.b0), (w.free_b1, w.b1)):
+                        if is_free:
+                            zq = clamp(pt[2], 0.0, self.height)
+                            q = (w.a, be, zq) if w.axis == "x" else (be, w.a, zq)
+                            d_diff, dd = _excess_path(a, q, b, dist)
+                            l_diff = knife_edge_db(dd, lam) + (self._pl_term(d_diff) - pl_dir)
+                            trans += 10.0 ** (-l_diff / 10.0)
+                    l_eff = max(0.0, min(l_solid, -10.0 * math.log10(max(trans, 1e-12))))
+                    title = MATERIALS[w.material].title
+                    if l_solid - l_eff >= 1.0:
+                        title = f"{title} (diffracted)"
+                    out.append((t, pt, l_eff, title))
         for o in self.obstacles:
             per_m, cap = o.losses()
             if cap[k] <= 0.0 or per_m[k] <= 0.0:
@@ -955,25 +1172,30 @@ class Site:
             hit = segment_in_box(a, b, (o.x, o.y, o.z0), (o.x + o.w, o.y + o.d, o.z0 + o.h))
             if hit is not None:
                 t0, t1 = hit
-                loss = min(cap[k], per_m[k] * (t1 - t0) * math.dist(a, b))
+                loss = min(cap[k], per_m[k] * (t1 - t0) * dist)
                 tm = (t0 + t1) / 2
                 out.append((tm, tuple(a[m] + (b[m] - a[m]) * tm for m in range(3)), loss, o.name))
         out.sort(key=lambda c: c[0])
         return [c[1:] for c in out]
 
-    def wall_loss(self, a: tuple, b: tuple, band: str, walls: list[Wall] | None = None) -> float:
+    def wall_loss(self, a: tuple, b: tuple, band: str, walls: list[Wall] | None = None,
+                  freq_mhz: float | None = None) -> float:
         """dB lost in the walls and obstacles crossed by the straight line a -> b (points are (x, y, z))."""
-        return sum(c[1] for c in self.crossings(a, b, band, walls))
+        return sum(c[1] for c in self.crossings(a, b, band, walls, freq_mhz))
 
-    def path_loss(self, distance_m: float, band: str) -> float:
-        d = max(distance_m, 0.1)
-        ref = 20.0 * math.log10(BAND_MHZ.get(band, BAND_MHZ["5"])) - 27.55       # free-space loss at 1 m
-        n = CLUTTER[self.clutter][1] if d > 1.0 else 2.0
-        return ref + 10.0 * n * math.log10(d)
+    def path_loss(self, distance_m: float, band: str, freq_mhz: float | None = None) -> float:
+        f = freq_mhz if freq_mhz is not None else BAND_MHZ.get(band, BAND_MHZ["5"])
+        const = FSPL_CONST if self.physics == "full" else -27.55
+        ref = 20.0 * math.log10(f) + const       # free-space loss at 1 m
+        return ref + self._pl_term(distance_m)
 
     def rssi(self, ap: AccessPoint, pt: tuple, walls: list[Wall] | None = None) -> float:
         d = math.dist((ap.x, ap.y, ap.z), pt)
-        return ap.tx_dbm - self.path_loss(d, ap.band) - self.wall_loss((ap.x, ap.y, ap.z), pt, ap.band, walls)
+        full = self.physics == "full"
+        freq = emitter_freq_mhz(ap) if full else BAND_MHZ.get(ap.band, BAND_MHZ["5"])
+        gain = antenna_gain_db(getattr(ap, "mount", "ceiling"), pt[2] - ap.z, d) if full else 0.0
+        return ap.tx_dbm + gain - self.path_loss(d, ap.band, freq) - self.wall_loss(
+            (ap.x, ap.y, ap.z), pt, ap.band, walls, freq)
 
     def best(self, pt: tuple, walls: list[Wall] | None = None, band: str | None = None) -> tuple[float, Emitter | None]:
         """Strongest signal at ``pt`` (on ``band``, None = any band) and the radio it comes from.  Neighbours'
@@ -1007,7 +1229,7 @@ class Site:
                 want = r.width if r.width in wc.WIDTHS[r.band] else wc.DEFAULT_WIDTH[r.band]
                 ch = r.channel if wc.is_channel(r.band, r.channel) else wc.default_channel(r.band, want, k)
                 out.append(Emitter(ap.name, ap.x, ap.y, ap.z, r.tx_dbm, r.band, ch, wc.fit_width(r.band, ch, want),
-                                   ap.neighbour, i))
+                                   ap.neighbour, i, ap.mount))
         return out
 
     def coverage(self, nx: int = 48, ny: int = 32, z: float | None = None) -> list[list[float]]:

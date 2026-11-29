@@ -23,9 +23,9 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QGridLayout, QGroupBox, QHBoxLayout, QLabel, QListWidget, QProgressDialog, QPushButton,
-                               QScrollArea, QSlider, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+                               QGridLayout, QGroupBox, QHBoxLayout, QLabel, QListWidget, QProgressBar,
+                               QProgressDialog, QPushButton, QScrollArea, QSlider, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import wifi_field as wf
 from .. import wifi_anim as wa
@@ -60,6 +60,37 @@ RAMPS: dict[str, tuple[str, tuple]] = {
 INK = "#14181d"                   # contour and grid lines on the heat map (the same in both themes)
 OBSTACLE_COLOR = "#46607f"        # machines and racking: steel blue, apart from the grey walls
 _LUT: dict[str, np.ndarray] = {}
+_AP_MODELS_DIR = Path(__file__).resolve().parent / "ap_models"
+_AP_PIXMAPS: dict[str, QPixmap | None] = {}
+
+
+def ap_image_path(ap: ws.AccessPoint | None) -> Path | None:
+    """Resolved path to an AP's hardware sprite (custom photo override or built-in model PNG), or None."""
+    if ap is None:
+        return None
+    custom = str(getattr(ap, "image", "") or "").strip()
+    if custom:
+        p = Path(custom)
+        if p.is_file():
+            return p
+    m = ws.AP_MODELS.get(getattr(ap, "model", "generic"))
+    if m is not None and m.image:
+        p = _AP_MODELS_DIR / m.image
+        if p.is_file():
+            return p
+    return None
+
+
+def ap_pixmap(ap: ws.AccessPoint | None) -> QPixmap | None:
+    """Cached hardware QPixmap for ``ap`` (None for the default vector glyph)."""
+    p = ap_image_path(ap)
+    if p is None:
+        return None
+    key = str(p)
+    if key not in _AP_PIXMAPS:
+        pm = QPixmap(key)
+        _AP_PIXMAPS[key] = pm if not pm.isNull() else None
+    return _AP_PIXMAPS[key]
 
 
 def ramp_lut(name: str) -> np.ndarray:
@@ -1033,22 +1064,38 @@ class SiteView(QWidget):
                 p.setBrush(T.alpha(tk.accent_ring, 0.22 * b))
                 grow = r * (1.0 + 1.6 * (1.0 - b))
                 p.drawEllipse(top, grow + 3, grow + 3)
-        if sel:
-            p.setPen(Qt.NoPen)
-            p.setBrush(T.alpha(tk.accent_ring, 0.30))
-            p.drawEllipse(top, r + 5, r + 5)
-        p.setPen(QPen(tk.accent_ring if ap.enabled else tk.N(8), 2.0))
-        p.setBrush(tk.card)
-        p.drawEllipse(top, r, r)
-        g = r * 1.25
-        draw_glyph(p, QRectF(top.x() - g / 2, top.y() - g / 2 - r * 0.08, g, g), "ap",
-                   QColor(tk.ink if ap.enabled else tk.muted))
+        pm = ap_pixmap(ap)
+        if pm is not None:
+            size = ws.clamp(r * 3.0, 28.0, 56.0)
+            if sel:
+                p.setPen(QPen(tk.accent_ring, 2.0))
+                p.setBrush(T.alpha(tk.accent_ring, 0.22))
+                p.drawEllipse(top, size * 0.56, size * 0.56)
+            p.save()
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            if not ap.enabled:
+                p.setOpacity(0.42)
+            p.drawPixmap(QRectF(top.x() - size / 2.0, top.y() - size / 2.0, size, size), pm, QRectF(pm.rect()))
+            p.restore()
+            label_y = top.y() - size / 2.0 - 12.0
+        else:
+            if sel:
+                p.setPen(Qt.NoPen)
+                p.setBrush(T.alpha(tk.accent_ring, 0.30))
+                p.drawEllipse(top, r + 5, r + 5)
+            p.setPen(QPen(tk.accent_ring if ap.enabled else tk.N(8), 2.0))
+            p.setBrush(tk.card)
+            p.drawEllipse(top, r, r)
+            g = r * 1.25
+            draw_glyph(p, QRectF(top.x() - g / 2, top.y() - g / 2 - r * 0.08, g, g), "ap",
+                       QColor(tk.ink if ap.enabled else tk.muted))
+            label_y = top.y() - r - 12.0
         text = ap.name if ap.enabled else f"{ap.name} · off"
         if sel:
             text += "".join(f" · {ws.BAND_TITLES[e.band]} ch {e.channel}/{e.width} {e.tx_dbm:g} dBm" for e in ems)
         elif self.band is not None or self.map_kind != "signal":
             text += "".join(f" · {e.channel}" for e in ems if self.band is None or e.band == self.band)
-        T.draw_pill(p, QPointF(top.x(), top.y() - r - 12), text, tk, text_color=tk.ink, bold=sel,
+        T.draw_pill(p, QPointF(top.x(), label_y), text, tk, text_color=tk.ink, bold=sel,
                     border=tk.accent_ring if sel else None)
 
     def ap_emitters(self, idx: int) -> list:
@@ -1269,7 +1316,22 @@ class SiteView(QWidget):
         yy = top + 26 * k
         p.setFont(font(17, 700))
         p.setPen(ink)
-        p.drawText(QRectF(cx0, yy, cw, 22 * k), Qt.AlignLeft | Qt.AlignVCenter, "Wi-Fi")
+        p.drawText(QRectF(cx0, yy, cw * 0.55, 22 * k), Qt.AlignLeft | Qt.AlignVCenter, "Wi-Fi")
+        # clear PASS / WEAK technician badge right in the phone header
+        lk_hdr = wl.link(self.site, v, ap, rd.interference, len(rd.sharing)) if ap is not None else None
+        if ap is None:
+            b_txt, b_bg = "NO SIGNAL", QColor("#c62828")
+        elif v >= -55.0 and rd.sinr >= 25.0 and (lk_hdr is None or lk_hdr.snr_db >= 25.0):
+            b_txt, b_bg = "✓ PASS", QColor("#1f8f45")
+        else:
+            b_txt, b_bg = "WEAK", QColor("#d97706")
+        pill = QRectF(cx0 + cw - 58 * k, yy + 2 * k, 58 * k, 18 * k)
+        p.setPen(Qt.NoPen)
+        p.setBrush(b_bg)
+        p.drawRoundedRect(pill, 9 * k, 9 * k)
+        p.setFont(font(9.0, 700))
+        p.setPen(QColor("#ffffff"))
+        p.drawText(pill, Qt.AlignCenter, b_txt)
         yy += 28 * k
         # the network it is on
         c = QRectF(cx0, yy, cw, 96 * k)
@@ -1310,33 +1372,35 @@ class SiteView(QWidget):
                 p.drawText(QRectF(ci.right() - room, ci.top() + 52 * k, room, 28 * k), Qt.AlignRight | Qt.AlignVCenter,
                            T.fm(p.font()).elidedText(ws.band_title(v), Qt.ElideRight, room))
         yy = c.bottom() + 8 * k
-        # SINR and speed
+        # SINR, uplink SNR and speed
         rows = []
         if ap is not None:
-            lk = wl.link(self.site, v, ap, rd.interference)
+            lk = wl.link(self.site, v, ap, rd.interference, len(rd.sharing))
             rows.append(("SINR", f"{rd.sinr:.0f} dB · {wm.SINR.class_name(rd.sinr)}"))
             if lk is not None:
+                up_tag = f"{lk.up_snr_db:.0f} dB" + (f" · MCS {lk.mcs}" if lk.mcs >= 0 else "")
+                rows.append(("Uplink", up_tag))
                 rows.append(("Speed", lk.speed_text()))
             others = len(rd.sharing)
             rows.append(("Channel", "to itself" if not others else f"shared with {others}"))
-        p.setFont(font(10.5, 500))
+        p.setFont(font(10.0, 500))
         for name, val in rows:
             p.setPen(muted)
-            p.drawText(QRectF(cx0 + 2 * k, yy, cw * 0.32, 16 * k), Qt.AlignLeft | Qt.AlignVCenter, name)
+            p.drawText(QRectF(cx0 + 2 * k, yy, cw * 0.32, 15 * k), Qt.AlignLeft | Qt.AlignVCenter, name)
             p.setPen(ink)
-            p.drawText(QRectF(cx0 + cw * 0.3, yy, cw * 0.7 - 2 * k, 16 * k), Qt.AlignRight | Qt.AlignVCenter,
+            p.drawText(QRectF(cx0 + cw * 0.3, yy, cw * 0.7 - 2 * k, 15 * k), Qt.AlignRight | Qt.AlignVCenter,
                        T.fm(p.font()).elidedText(val, Qt.ElideRight, cw * 0.7 - 2 * k))
-            yy += 17 * k
-        yy += 4 * k
+            yy += 15.5 * k
+        yy += 3 * k
         # the signal along the route so far
-        g = QRectF(cx0, yy, cw, 62 * k)
+        g = QRectF(cx0, yy, cw, 58 * k)
         p.setPen(Qt.NoPen)
         p.setBrush(card)
         p.drawRoundedRect(g, 10 * k, 10 * k)
         p.setFont(font(9, 600))
         p.setPen(muted)
-        p.drawText(QRectF(g.left() + 8 * k, g.top() + 3 * k, g.width(), 13 * k), Qt.AlignLeft | Qt.AlignVCenter,
-                   "Signal along the route")
+        p.drawText(QRectF(g.left() + 8 * k, g.top() + 3 * k, g.width() - 16 * k, 13 * k),
+                   Qt.AlignLeft | Qt.AlignVCenter, "Route signal (−55 dBm)")
         gp = g.adjusted(8 * k, 18 * k, -8 * k, -6 * k)
         samples = [sm for sm in self.walk_samples() if sm.dist <= self.walk_dist + 1e-6]
         span = 15.0                                     # metres shown
@@ -1347,6 +1411,9 @@ class SiteView(QWidget):
             fx = (sm.dist - lo_d) / span
             fy = (ws.clamp(sm.dbm, -95.0, -30.0) + 95.0) / 65.0
             return QPointF(gp.left() + fx * gp.width(), gp.bottom() - fy * gp.height())
+        p.setPen(QPen(T.alpha(QColor("#23a046"), 0.55), 1.0 * k, Qt.DashLine))
+        yl55 = gp.bottom() - (-55.0 + 95.0) / 65.0 * gp.height()
+        p.drawLine(QPointF(gp.left(), yl55), QPointF(gp.right(), yl55))
         p.setPen(QPen(T.alpha(muted, 0.35), 1.0 * k, Qt.DashLine))
         for lvl in (-67.0, -82.0):
             yl = gp.bottom() - (lvl + 95.0) / 65.0 * gp.height()
@@ -1451,7 +1518,8 @@ class SiteView(QWidget):
             if src is not None:
                 p.setPen(QPen(ink, 1.3, Qt.DashLine))
                 p.drawLine(src, at)
-            for cpt, loss, what in s.crossings((ap.x, ap.y, ap.z), pt, ap.band, self._walls):
+            freq = ws.emitter_freq_mhz(ap) if s.physics == "full" else ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])
+            for cpt, loss, what in s.crossings((ap.x, ap.y, ap.z), pt, ap.band, self._walls, freq):
                 sp = fr.proj(cpt)
                 if sp is None:
                     continue
@@ -1470,7 +1538,7 @@ class SiteView(QWidget):
             text = (f"{fmt_dbm(v)} · {ws.band_title(v)} · from {ap.name}, {dist:.1f} m · "
                     f"{ws.BAND_TITLES[ap.band]} ch {ap.channel}")
         lines = [text]
-        lk = wl.link(s, v, ap, rd.interference if rd is not None else None)
+        lk = wl.link(s, v, ap, rd.interference if rd is not None else None, len(rd.sharing) if rd is not None else 0)
         if lk is not None:
             lines.append(self.link_text(lk))
         if rd is not None and rd.serving is not None and len(rd.heard) > 1:
@@ -1491,11 +1559,12 @@ class SiteView(QWidget):
 
     @staticmethod
     def link_text(lk) -> str:
-        """'SNR 31 dB · 288-649 Mbit/s · phone heard at −72 dBm (the phone limits) · ±5 dB'."""
+        """'SNR 31 dB · MCS 11 · 288-649 Mbit/s · phone heard at −72 dBm (the phone limits) · ±5 dB'."""
         if lk.rate_hi <= 0.0:
             return f"No usable link · phone heard at {fmt_dbm(lk.up_dbm)} · ±{lk.spread_db:g} dB"
         up = f"phone heard at {fmt_dbm(lk.up_dbm)}" + (" (the phone limits)" if lk.uplink_limits else "")
-        return f"SNR {lk.snr_db:.0f} dB · {lk.speed_text()} · {up} · ±{lk.spread_db:g} dB"
+        mcs = f"MCS {lk.mcs} · " if getattr(lk, "mcs", -1) >= 0 else ""
+        return f"SNR {lk.snr_db:.0f} dB · {mcs}{lk.speed_text()} · {up} · ±{lk.spread_db:g} dB"
 
     def legend_rect(self) -> QRectF:
         h = 62 + 20 * len(self.scale.rows()) + 30
@@ -1561,8 +1630,12 @@ class SiteView(QWidget):
         p.setPen(tk.muted)
         floor = f"% = share of the {'indoor ' if self.site.outside_rects() else ''}floor"
         if self.map_kind == "signal":
-            foot = (f"{floor}. Predicted ±{ws.UNCERTAINTY_DB.get(self.site.clutter, 5.0):g} dB from distance, walls "
-                    "and obstacles: an estimate, not a site survey.")
+            if self.site.physics == "full":
+                foot = (f"{floor}. Full RF (Fresnel + diffraction + 3D antenna), "
+                        f"±{ws.UNCERTAINTY_DB.get(self.site.clutter, 5.0):g} dB estimate.")
+            else:
+                foot = (f"{floor}. Predicted ±{ws.UNCERTAINTY_DB.get(self.site.clutter, 5.0):g} dB from distance, walls "
+                        "and obstacles: an estimate, not a site survey.")
         else:
             foot = (f"{floor}{' with service' if self.map_kind == 'sharing' else ''}. Every radio counted as sending "
                     "at once: the busy hour.")
@@ -1574,13 +1647,11 @@ class SiteView(QWidget):
         p.setFont(f)
         p.setPen(tk.muted)
         if self.pov:
-            hint = "Phone's-eye view · Drag: look around · Wheel: field of view · Double-click: look ahead"
+            hint = "Phone view · Drag: look around · Scroll: zoom · Double-click: look ahead"
         elif self.walk_drawing:
-            hint = "Hold the button and draw the route, or click points · let go, Enter or right-click: done · " \
-                   "Esc: cancel"
+            hint = "Hold and draw a walk path on the floor (or click points) · Release or Enter to finish · Esc to cancel"
         else:
-            hint = "Drag: orbit · Wheel: zoom · Right-drag: pan · Drag an access point to move it · " \
-                   "Double-click: fit"
+            hint = "Drag: rotate · Scroll: zoom · Right-drag: move · Drag an AP to reposition · Double-click: fit view"
         if self._gl is None and self._gl_tried and self._want_gl:
             hint = f"No waves or fog in the air: no usable graphics card ({self.gl_reason}). " + hint
         p.drawText(QRectF(10, self.height() - 24, self.width() - 20, 18), Qt.AlignLeft | Qt.AlignVCenter,
@@ -1603,7 +1674,8 @@ class SiteView(QWidget):
             if sp is None:
                 continue
             dist = math.hypot(sp.x() - pos.x(), sp.y() - pos.y())
-            if dist <= self.ap_radius(fr, ap) + 4 and dist < best:
+            rad = max(self.ap_radius(fr, ap) + 4, 22.0 if ap_pixmap(ap) is not None else 0.0)
+            if dist <= rad and dist < best:
                 best, hit = dist, i
         return hit
 
@@ -1800,9 +1872,50 @@ def _set_combo(c: QComboBox, key) -> None:
     c.setCurrentIndex(i if i >= 0 else 0)
 
 
+def _collapsible(title: str, body: QWidget, expanded: bool = False) -> QWidget:
+    """Clean disclosure toggle that hides engineer-level controls until a technician asks for them."""
+    wrap = QWidget()
+    lay = QVBoxLayout(wrap)
+    lay.setContentsMargins(0, 2, 0, 0)
+    lay.setSpacing(6)
+    btn = QPushButton(f"{'▾' if expanded else '▸'}  {title}")
+    btn.setCheckable(True)
+    btn.setChecked(expanded)
+    btn.setFlat(True)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setStyleSheet("QPushButton { text-align: left; font-weight: 600; padding: 4px 2px; border: none; }")
+    body.setVisible(expanded)
+
+    def _toggle(on: bool) -> None:
+        btn.setText(f"{'▾' if on else '▸'}  {title}")
+        body.setVisible(on)
+
+    btn.toggled.connect(_toggle)
+    lay.addWidget(btn)
+    lay.addWidget(body)
+    return wrap
+
+
+def _tab_page(*widgets) -> QScrollArea:
+    """One scrollable tab page with calm spacing and zero horizontal scrollbar."""
+    page = QWidget()
+    v = QVBoxLayout(page)
+    v.setContentsMargins(10, 10, 10, 12)
+    v.setSpacing(10)
+    for w in widgets:
+        v.addWidget(w)
+    v.addStretch(1)
+    sc = QScrollArea()
+    sc.setWidgetResizable(True)
+    sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    sc.setFrameShape(QScrollArea.NoFrame)
+    sc.setWidget(page)
+    return sc
+
+
 class SiteWindow(QWidget):
-    """The 3D site view with its side panel.  ``save`` receives ``site.to_dict()`` and the view settings
-    after every change."""
+    """The 3D site view with a technician-first side panel.  ``save`` receives ``site.to_dict()`` and the view
+    settings after every change."""
 
     def __init__(self, site: ws.Site, save=None, title: str = "", parent=None, gl: bool | None = None,
                  ui: dict | None = None):
@@ -1810,7 +1923,7 @@ class SiteWindow(QWidget):
         self.site = site
         self._save = save
         self._loading = False
-        self.setWindowTitle("3D site – Wi-Fi heat map" + (f" – {title}" if title else ""))
+        self.setWindowTitle("3D Wi-Fi Planner" + (f" – {title}" if title else ""))
         self.view = SiteView(site, gl=gl)
         ui = ui if isinstance(ui, dict) else {}
         self.view.set_look(heat=bool(ui.get("heat", True)), ramp=ui.get("ramp"), drift=bool(ui.get("drift", True)),
@@ -1844,25 +1957,43 @@ class SiteWindow(QWidget):
         self._save_timer.setInterval(500)
         self._save_timer.timeout.connect(self.flush)
 
-        panel = QWidget()
-        pv = QVBoxLayout(panel)
-        pv.setContentsMargins(12, 12, 12, 12)
-        pv.setSpacing(12)
-        for box in (self._room_box(), self._view_box(), self._channels_box(), self._walk_box(), self._space_box(),
-                    self._walls_box(), self._obstacles_box(), self._aps_box(), self._plan_box()):
-            pv.addWidget(box)
-        pv.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(panel)
-        scroll.setFixedWidth(404)
-        scroll.setFrameShape(QScrollArea.NoFrame)
+        # Build the sections first so cross-references (like Undo & quick toggles) connect cleanly
+        header = self._room_box()
+        view_box = self._view_box()
+        quick_bar = self._quick_view_box()
+        aps_box = self._aps_box()
+        plan_box = self._plan_box()
+        walk_box = self._walk_box()
+        space_box = self._space_box()
+        walls_box = self._walls_box()
+        obs_box = self._obstacles_box()
+        chans_box = self._channels_box()
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(_tab_page(quick_bar, aps_box, plan_box), "Install")
+        self.tabs.addTab(_tab_page(walk_box), "Phone Test")
+        self.tabs.addTab(_tab_page(space_box, walls_box, obs_box), "Walls")
+        self.tabs.addTab(_tab_page(chans_box, view_box), "Channels")
+
+        sidebar = QWidget()
+        sidebar.setFixedWidth(404)
+        sv = QVBoxLayout(sidebar)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(0)
+        sv.addWidget(header)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Plain)
+        sep.setStyleSheet(f"color: {T.tokens().card_border.name()};")
+        sv.addWidget(sep)
+        sv.addWidget(self.tabs, 1)
+
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.view, 1)
-        lay.addWidget(scroll)
+        lay.addWidget(sidebar)
         self.resize(1280, 800)
         self.reload()
 
@@ -1880,11 +2011,18 @@ class SiteWindow(QWidget):
         self._save_timer.start()
 
     def _walk_box(self) -> QGroupBox:
-        box = QGroupBox("Phone walk")
+        box = QGroupBox("Test Wi-Fi with a virtual phone")
         v = QVBoxLayout(box)
+        v.setSpacing(8)
+        tip = QLabel("Draw a line through the rooms on the 3D map. The phone walks the path and shows the exact "
+                     "signal and speed a customer would get.")
+        tip.setWordWrap(True)
+        tip.setProperty("role", "caption")
+        v.addWidget(tip)
         row = QHBoxLayout()
-        self.k_draw = QPushButton("Draw a route")
+        self.k_draw = QPushButton("Draw route")
         self.k_draw.setCheckable(True)
+        self.k_draw.setProperty("role", "primary")
         self.k_draw.setToolTip("Hold the mouse button and draw the route on the floor (over furniture too), or click\n"
                                "points one by one; let go, double-click, Enter or right-click to finish (Esc cancels)")
         self.k_walk = QPushButton("Walk")
@@ -1894,18 +2032,21 @@ class SiteWindow(QWidget):
             row.addWidget(b_)
         row.addStretch(1)
         speed_row = QHBoxLayout()
-        speed_row.addWidget(QLabel("Pace"))
-        self.k_speed = _combo([(1.4, "Walking (1.4 m/s)"), (4.2, "3 x"), (14.0, "10 x")])
+        speed_row.addWidget(QLabel("Walk speed"))
+        self.k_speed = _combo([(1.4, "Normal walk"), (4.2, "Fast (3×)"), (14.0, "Quick scan (10×)")])
         speed_row.addWidget(self.k_speed, 1)
-        self.k_pov = QCheckBox("Phone's-eye view")
-        self.k_pov.setToolTip("Walk the route yourself: the camera goes along at eye height, with the phone in your\n"
-                              "hand showing the access point it is on, the band, the channel and the signal.\n"
-                              "Drag to look around, wheel for a wider view, double-click to look ahead again.")
+        self.k_pov = QCheckBox("First-person view (phone in hand)")
+        self.k_pov.setToolTip("Walk the route yourself at eye height, with the phone in your hand showing signal,\n"
+                              "PASS/WEAK status and channel. Drag to look around; double-click to look ahead.")
+        self.k_pass_lbl = QLabel()
+        self.k_pass_lbl.setWordWrap(True)
+        self.k_pass_lbl.setVisible(False)
         self.k_status = QLabel()
         self.k_status.setWordWrap(True)
         v.addLayout(row)
         v.addLayout(speed_row)
         v.addWidget(self.k_pov)
+        v.addWidget(self.k_pass_lbl)
         v.addWidget(self.k_status)
         self.k_draw.toggled.connect(self._walk_draw_toggled)
         self.k_walk.toggled.connect(self._walk_play_toggled)
@@ -1951,15 +2092,47 @@ class SiteWindow(QWidget):
         self.k_clear.setEnabled(bool(v.walk_path))
         self.k_pov.setEnabled(len(v.walk_path) >= 2 and not v.walk_drawing)
         self.k_status.setText(v.walk_status())
+        if hasattr(self, "k_pass_lbl"):
+            if len(v.walk_path) >= 2 and not v.walk_drawing:
+                x, y = wa.walk_position(v.walk_path, v.walk_dist)
+                rd = v.phone_reading((x, y, self.site.slice_z))
+                lk = wl.link(self.site, rd.signal, rd.serving, rd.interference, len(rd.sharing)) if rd.serving else None
+                if rd.serving is None:
+                    self.k_pass_lbl.setText("✗ No Wi-Fi signal at this spot")
+                    self.k_pass_lbl.setStyleSheet("color: #e5484d; font-weight: 700;")
+                elif rd.signal >= -55.0 and rd.sinr >= 25.0 and (lk is None or lk.snr_db >= 25.0):
+                    self.k_pass_lbl.setText(f"✓ PASS here · {fmt_dbm(rd.signal)} · {rd.sinr:.0f} dB SNR")
+                    self.k_pass_lbl.setStyleSheet("color: #23a046; font-weight: 700;")
+                else:
+                    self.k_pass_lbl.setText(f"⚠ Weak spot · {fmt_dbm(rd.signal)} · {rd.sinr:.0f} dB SNR")
+                    self.k_pass_lbl.setStyleSheet("color: #d97706; font-weight: 700;")
+                self.k_pass_lbl.setVisible(True)
+            else:
+                self.k_pass_lbl.setVisible(False)
         if not v.walking:
             self._save_timer.start()
 
-    def _room_box(self) -> QGroupBox:
-        box = QGroupBox("Room")
+    def _room_box(self) -> QWidget:
+        """Always-visible top header: room switcher, live green coverage meter, and one-click auto-align."""
+        box = QWidget()
         v = QVBoxLayout(box)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(8)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         self.r_title = QLabel()
         self.r_title.setWordWrap(True)
-        self.r_title.setFont(T.type("label"))
+        f_title = T.type("label")
+        f_title.setPointSizeF(f_title.pointSizeF() + 1.5)
+        f_title.setWeight(QFont.Weight.Bold)
+        self.r_title.setFont(f_title)
+        self.r_library = QPushButton("Change room…")
+        self.r_library.setToolTip("Open a ready floor plan (Israeli homes & workplaces) or a saved room file")
+        self.r_save = QPushButton("Save…")
+        self.r_save.setToolTip("Save this floor plan and AP layout to a file")
+        top_row.addWidget(self.r_title, 1)
+        top_row.addWidget(self.r_library)
+        top_row.addWidget(self.r_save)
         self.r_title_he = QLabel()
         self.r_title_he.setWordWrap(True)
         self.r_title_he.setAlignment(Qt.AlignRight)
@@ -1969,27 +2142,140 @@ class SiteWindow(QWidget):
         self.r_source.setOpenExternalLinks(True)
         self.r_source.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self.r_source.setObjectName("muted")
+
+        # Live floor health summary card
+        tk = T.tokens()
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background: {tk.N(2).name()}; border: 1px solid {tk.card_border.name()}; "
+            "border-radius: 8px; }")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(10, 8, 10, 8)
+        cv.setSpacing(4)
+        self.live_badge = QLabel("Floor coverage")
+        self.live_badge.setStyleSheet("border: none; font-weight: 700;")
+        self.live_bar = QProgressBar()
+        self.live_bar.setRange(0, 100)
+        self.live_bar.setTextVisible(False)
+        self.live_bar.setFixedHeight(7)
+        self.live_detail = QLabel()
+        self.live_detail.setWordWrap(True)
+        self.live_detail.setProperty("role", "caption")
+        self.live_detail.setStyleSheet("border: none;")
+        cv.addWidget(self.live_badge)
+        cv.addWidget(self.live_bar)
+        cv.addWidget(self.live_detail)
+
+        # Hero one-click button + Undo right beside it
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(6)
+        self.r_perfect = QPushButton("Make Whole Floor Green (−55 dBm)")
+        self.r_perfect.setProperty("role", "primary")
+        self.r_perfect.setStyleSheet(
+            "QPushButton { background-color: #1f8f45; color: #ffffff; font-weight: 700; "
+            "padding: 8px 12px; border-radius: 7px; border: none; }"
+            "QPushButton:hover { background-color: #23a046; }"
+            "QPushButton:pressed { background-color: #167335; }")
+        self.r_perfect.setToolTip(
+            "Automatically place and align APs so 100 % of the indoor floor is green:\n"
+            "≥ −55 dBm signal and ≥ 25 dB SNR on the simulated phone, with zero channel clashes.")
+        self.r_perfect.clicked.connect(lambda: self.perfect_green_floor())
+        self.r_undo = QPushButton("Undo")
+        self.r_undo.setEnabled(False)
+        self.r_undo.setToolTip("Restore the previous access points")
+        self.r_undo.clicked.connect(self.undo_plan)
+        hero_row.addWidget(self.r_perfect, 1)
+        hero_row.addWidget(self.r_undo)
+
+        self.r_perfect_status = QLabel()
+        self.r_perfect_status.setWordWrap(True)
+        self.r_perfect_status.setProperty("role", "caption")
+        self.r_perfect_status.setVisible(False)
         self.problems_lbl = QLabel()
         self.problems_lbl.setWordWrap(True)
-        self.problems_lbl.setStyleSheet(f"color: {T.tokens().text('warn').name()}")
+        self.problems_lbl.setStyleSheet(f"color: {tk.text('warn').name()}")
         self.problems_lbl.setVisible(False)
-        row = QHBoxLayout()
-        self.r_library = QPushButton("Room library…")
-        self.r_library.setToolTip("Start from one of the ready rooms (Israeli homes and workplaces drawn from "
-                                  "published plans) or open a room file")
-        self.r_save = QPushButton("Save as file…")
-        self.r_save.setToolTip("Save this room as a file you can open again or share")
-        row.addWidget(self.r_library)
-        row.addWidget(self.r_save)
-        row.addStretch(1)
-        v.addWidget(self.r_title)
+
+        v.addLayout(top_row)
         v.addWidget(self.r_title_he)
         v.addWidget(self.r_source)
-        v.addLayout(row)
+        v.addWidget(card)
+        v.addLayout(hero_row)
+        v.addWidget(self.r_perfect_status)
         v.addWidget(self.problems_lbl)
         self.r_library.clicked.connect(self.open_library)
         self.r_save.clicked.connect(self.save_as)
         return box
+
+    def _quick_view_box(self) -> QGroupBox:
+        """One-click map switcher and 3D toggles right on the Install tab."""
+        box = QGroupBox("3D Map View")
+        v = QVBoxLayout(box)
+        v.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self._quick_map_btns: dict[str, QPushButton] = {}
+        tk = T.tokens()
+        btn_qss = (f"QPushButton:checked {{ background: {tk.accent_fill.name()}; color: #ffffff; "
+                   f"border: 1px solid {tk.accent_fill.name()}; font-weight: 600; }}")
+        for key, label, tip in (("signal", "Signal", "Show Wi-Fi signal strength (dBm)"),
+                                ("sinr", "Quality", "Show signal quality against interference (SNR)"),
+                                ("sharing", "Clashes", "Show where APs share the same channel")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setStyleSheet(btn_qss)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c, k=key: (self.view.set_map(kind=k), self._save_timer.start()))
+            row.addWidget(b, 1)
+            self._quick_map_btns[key] = b
+        self.q_fit = QPushButton("Reset view")
+        self.q_fit.setToolTip("Centre and fit the 3D room in the window")
+        self.q_fit.clicked.connect(self.view.fit)
+        row.addWidget(self.q_fit)
+        v.addLayout(row)
+        toggles = QHBoxLayout()
+        toggles.setSpacing(10)
+        toggles.addWidget(self.v_heat)
+        toggles.addWidget(self.v_drift)
+        toggles.addWidget(self.v_packets)
+        toggles.addStretch(1)
+        v.addLayout(toggles)
+        return box
+
+    def _update_live_health(self) -> None:
+        """Update the always-visible floor coverage card in plain technician language."""
+        if not hasattr(self, "live_badge"):
+            return
+        s = self.site
+        own_aps = [a for a in s.aps if a.enabled and not a.neighbour]
+        if not own_aps:
+            self.live_badge.setText("No Wi-Fi access points active")
+            self.live_badge.setStyleSheet("border: none; font-weight: 700; color: #e5484d;")
+            self.live_bar.setValue(0)
+            self.live_detail.setText("Click 'Make Whole Floor Green' below or add an AP.")
+            return
+        plane = self.view.plane
+        mask = wf.indoor_mask(s, self.view.engine.grid)
+        vals = plane[mask] if (mask is not None and mask.shape == plane.shape and mask.any()) else plane.ravel()
+        pct_55 = 100.0 * float((vals >= -55.0).mean()) if vals.size else 0.0
+        worst = float(vals.min()) if vals.size else ws.NO_SIGNAL
+        conflicts = [c for c in wi.channel_conflicts(s) if not c.b.neighbour]
+        pct_i = int(round(pct_55))
+        self.live_bar.setValue(pct_i)
+        if pct_55 >= 99.0 and not conflicts:
+            col, label = "#23a046", f"✓ {pct_55:.0f} % Green (≥ −55 dBm) · Ready"
+        elif pct_55 >= 80.0:
+            col, label = "#d97706", f"{pct_55:.0f} % Green (≥ −55 dBm)"
+        else:
+            col, label = "#e5484d", f"{pct_55:.0f} % Green · Needs better coverage"
+        self.live_badge.setText(label)
+        self.live_badge.setStyleSheet(f"border: none; font-weight: 700; color: {col};")
+        self.live_bar.setStyleSheet(
+            f"QProgressBar {{ background: {T.tokens().N(4).name()}; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background: {col}; border-radius: 3px; }}")
+        clash_txt = "No channel clash" if not conflicts else f"{len(conflicts)} channel clash{'es' if len(conflicts) != 1 else ''}"
+        self.live_detail.setText(f"{len(own_aps)} AP{'s' if len(own_aps) != 1 else ''} · "
+                                 f"Worst spot {fmt_dbm(worst)} · {clash_txt}")
 
     def _show_room_meta(self) -> None:
         m = self.site.meta
@@ -2020,7 +2306,10 @@ class SiteWindow(QWidget):
         self.view.selected = self.view.selected_wall = -1
         self._plan_undo = None                      # an Undo would bring another room's access points
         self.p_undo.setEnabled(False)
+        self.r_undo.setEnabled(False)
         self.p_result.setText("")
+        self.r_perfect_status.setText("")
+        self.r_perfect_status.setVisible(False)
         self.p_z.setValue(max(0.5, self.site.height - 0.3))
         self.reload()
         self.view.fit()
@@ -2054,44 +2343,39 @@ class SiteWindow(QWidget):
             self.problems_lbl.setVisible(True)
 
     def _view_box(self) -> QGroupBox:
-        box = QGroupBox("Heat map")
+        box = QGroupBox("Display & RF settings")
         f = QFormLayout(box)
-        self.v_heat = QCheckBox("Heat map on the floor")
+        self.v_heat = QCheckBox("Floor colours")
         self.v_heat.setChecked(self.view.show_heat)
+        self.v_heat.setToolTip("Show or hide the Wi-Fi colour map on the floor")
         self.v_ramp = _combo([(k, t) for k, (t, _s) in RAMPS.items()])
         _set_combo(self.v_ramp, self.view.ramp)
         self.v_glow = QSlider(Qt.Horizontal)
         self.v_glow.setRange(0, 100)
         self.v_glow.setValue(int(round(self.view.glow * 100)))
-        self.v_glow.setToolTip("How strongly the signal shows in the air (0 = floor only). The colour is the signal\n"
-                               "where it is; the waves' pace and the fog's billows are only for looks.\n"
-                               "Needs a graphics card with OpenGL 3.3.")
+        self.v_glow.setToolTip("How strongly the signal shows in the air (0 = floor only).")
         self.v_air = _combo(list(AIR_MODES.items()))
         _set_combo(self.v_air, self.view.air)
-        self.v_air.setToolTip("Waves: fronts leave every access point in all directions and fade as the signal\n"
-                              "weakens, so you see where walls and machines take it away.\nFog: a haze as thick as "
-                              "the signal is strong.")
-        self.v_drift = QCheckBox("Moving")
+        self.v_air.setToolTip("Waves: expanding rings from each AP. Fog: glowing haze showing signal strength.")
+        self.v_drift = QCheckBox("Waves")
         self.v_drift.setChecked(self.view.drift)
-        self.v_drift.setToolTip("Let the waves travel out / the fog drift (redraws the view 20 to 30 times a second).\n"
-                                "Real Wi-Fi travels at the speed of light: the pace is slowed down to be seen.")
-        self.v_slice = _spin(0, ws.MAX_HEIGHT, 0.1, " m", 2)
-        self.v_slice.setToolTip("Height of the device that receives: 1 m is a device on a bench")
-        self.v_clutter = _combo([(k, t) for k, (t, _n) in ws.CLUTTER.items()])
-        f.addRow(self.v_heat)
-        f.addRow("Colours", self.v_ramp)
-        f.addRow("In the air", self.v_air)
-        f.addRow("Strength", self.v_glow)
-        f.addRow("", self.v_drift)
-        self.v_packets = QCheckBox("Data packets to the phone")
+        self.v_drift.setToolTip("Animate expanding Wi-Fi waves in the 3D room")
+        self.v_packets = QCheckBox("Packets")
         self.v_packets.setChecked(self.view.packets)
-        self.v_packets.setToolTip("Packets stream between the serving access point and the phone (the walking phone,\n"
-                                  "or the spot under the pointer). Their pace follows the expected speed; they thin\n"
-                                  "out through walls; fewer come back when the phone's weaker signal limits the link.\n"
-                                  "Looks only: real Wi-Fi is instant.")
-        f.addRow("", self.v_packets)
-        f.addRow("Measured at", self.v_slice)
-        f.addRow("Environment", self.v_clutter)
+        self.v_packets.setToolTip("Show animated data packets flowing between the AP and the phone")
+        self.v_slice = _spin(0, ws.MAX_HEIGHT, 0.1, " m", 2)
+        self.v_slice.setToolTip("Height of the phone / device being measured (1.0 m = hand or desk height)")
+        self.v_clutter = _combo([(k, t) for k, (t, _n) in ws.CLUTTER.items()])
+        self.v_physics = _combo(list(ws.PHYSICS_MODES.items()))
+        self.v_physics.setToolTip(
+            "Full RF: realistic oblique wall attenuation, diffraction around doors & corners, 3D antenna pattern.\n"
+            "Simple: legacy straight-line model.")
+        f.addRow("Colour theme", self.v_ramp)
+        f.addRow("Air effect", self.v_air)
+        f.addRow("Air glow", self.v_glow)
+        f.addRow("Phone height", self.v_slice)
+        f.addRow("Room clutter", self.v_clutter)
+        f.addRow("RF engine", self.v_physics)
         self.v_heat.toggled.connect(lambda on: self._look_edited(heat=on))
         self.v_ramp.currentIndexChanged.connect(lambda _i: self._look_edited(ramp=self.v_ramp.currentData()))
         self.v_glow.valueChanged.connect(lambda val: self._look_edited(glow=val / 100.0))
@@ -2100,28 +2384,40 @@ class SiteWindow(QWidget):
         self.v_air.currentIndexChanged.connect(lambda _i: self._look_edited(air=self.v_air.currentData()))
         self.v_slice.valueChanged.connect(self._view_edited_panel)
         self.v_clutter.currentIndexChanged.connect(self._view_edited_panel)
+        self.v_physics.currentIndexChanged.connect(self._view_edited_panel)
         return box
 
     def _channels_box(self) -> QGroupBox:
-        box = QGroupBox("Bands, channels and interference")
+        box = QGroupBox("Channels & interference")
         v = QVBoxLayout(box)
+        v.setSpacing(8)
+        row = QHBoxLayout()
+        self.c_auto = QPushButton("Fix channels automatically")
+        self.c_auto.setProperty("role", "primary")
+        self.c_auto.setToolTip("Automatically pick non-overlapping channels for all your APs")
+        self.c_auto.clicked.connect(self.auto_channels)
+        self.c_neigh = QPushButton("+ Neighbour Wi-Fi")
+        self.c_neigh.setToolTip("Add a neighbouring apartment or shop router to see how it interferes with yours")
+        self.c_neigh.clicked.connect(self._add_neighbour)
+        row.addWidget(self.c_auto)
+        row.addWidget(self.c_neigh)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.c_plan = QLabel()
+        self.c_plan.setWordWrap(True)
+        self.c_plan.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.c_plan)
         f = QFormLayout()
         f.setContentsMargins(0, 0, 0, 0)
         self.c_band = _combo(BAND_CHOICES)
-        self.c_band.setToolTip("Which band the maps, the walk and the packets use. Every band: the strongest\n"
-                               "signal of any band (on the interference maps: the band with the best SINR,\n"
-                               "as a phone picks it).")
+        self.c_band.setToolTip("Filter the map and phone walk to one Wi-Fi band, or show the best of all bands.")
         self.c_metric = _combo(list(wm.METRICS.items()))
-        self.c_metric.setToolTip("Signal strength: the strongest of your access points.\n"
-                                 "SINR: the signal against noise plus every other radio that lands in its channel\n"
-                                 "(your other access points and the neighbours'): this decides the speed.\n"
-                                 "Radios sharing the channel: how many others a device here waits for before it\n"
-                                 "may talk (heard at -82 dBm on its channel, or -62 dBm of any energy).\n"
-                                 "Interference on one channel: how loud that channel is everywhere.")
+        self.c_metric.setToolTip("Choose what the floor colours show: Signal strength, Quality (SINR), Channel sharing, "
+                                 "or noise on one channel.")
         self.c_chan = _combo([])
-        self.c_chan.setToolTip("The channel the channel map shows (or click a channel in the spectrum below)")
-        f.addRow("Band", self.c_band)
-        f.addRow("Map", self.c_metric)
+        self.c_chan.setToolTip("Channel shown when Map is set to Interference on one channel")
+        f.addRow("Wi-Fi band", self.c_band)
+        f.addRow("Floor map", self.c_metric)
         f.addRow("Channel", self.c_chan)
         v.addLayout(f)
         from .spectrum import SpectrumView
@@ -2132,24 +2428,6 @@ class SiteWindow(QWidget):
         self.c_probe.setWordWrap(True)
         self.c_probe.setProperty("role", "caption")
         v.addWidget(self.c_probe)
-        self.c_plan = QLabel()
-        self.c_plan.setWordWrap(True)
-        self.c_plan.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        v.addWidget(self.c_plan)
-        row = QHBoxLayout()
-        self.c_auto = QPushButton("Auto channels")
-        self.c_auto.setToolTip("Give your radios the channels that interfere least with each other and with the\n"
-                               "neighbours' networks (widths are kept; DFS channels only when they help)")
-        self.c_auto.clicked.connect(self.auto_channels)
-        self.c_neigh = QPushButton("Add neighbours' network")
-        self.c_neigh.setToolTip("A network that is not yours (the flat next door, the shop downstairs): it\n"
-                                "interferes and takes airtime, it never serves your devices. Put it where its\n"
-                                "router is, behind the wall that separates you.")
-        self.c_neigh.clicked.connect(self._add_neighbour)
-        row.addWidget(self.c_auto)
-        row.addWidget(self.c_neigh)
-        row.addStretch(1)
-        v.addLayout(row)
         self.c_band.currentIndexChanged.connect(self._map_edited)
         self.c_metric.currentIndexChanged.connect(self._map_edited)
         self.c_chan.currentIndexChanged.connect(self._map_edited)
@@ -2168,6 +2446,8 @@ class SiteWindow(QWidget):
                 i = next((k for k in range(self.c_chan.count()) if self.c_chan.itemData(k) == vw.map_channel), 0)
                 self.c_chan.setCurrentIndex(i)
             self.c_chan.setEnabled(vw.map_kind == "channel")
+            for k, btn in getattr(self, "_quick_map_btns", {}).items():
+                btn.setChecked(vw.map_kind == k)
         finally:
             self._loading = False
 
@@ -2248,14 +2528,14 @@ class SiteWindow(QWidget):
         self._refresh(save=True)
 
     def _space_box(self) -> QGroupBox:
-        box = QGroupBox("Space")
+        box = QGroupBox("Room size")
         f = QFormLayout(box)
         self.sp_w = _spin(ws.MIN_SIDE, ws.MAX_SIDE, 0.5, " m")
         self.sp_d = _spin(ws.MIN_SIDE, ws.MAX_SIDE, 0.5, " m")
         self.sp_h = _spin(ws.MIN_HEIGHT, ws.MAX_HEIGHT, 0.1, " m")
-        f.addRow("Width", self.sp_w)
-        f.addRow("Depth", self.sp_d)
-        f.addRow("Height", self.sp_h)
+        f.addRow("Width (left–right)", self.sp_w)
+        f.addRow("Depth (front–back)", self.sp_d)
+        f.addRow("Ceiling height", self.sp_h)
         self.rooms_lbl = QLabel()
         self.rooms_lbl.setWordWrap(True)
         f.addRow("Rooms", self.rooms_lbl)
@@ -2352,18 +2632,22 @@ class SiteWindow(QWidget):
         f.addRow("Direction", self.w_axis)
         f.addRow("Position", at_row)
         f.addRow("", self.w_at_m)
-        f.addRow("Runs from", run_row)
         f.addRow("Material", self.w_mat)
-        f.addRow("Loss at 5 GHz", self.w_loss)
-        f.addRow("", self.w_loss_hint)
-        f.addRow("", self.w_outer)
         f.addRow("Door", self.w_door)
-        f.addRow("Door position", self.w_door_at)
-        f.addRow("Door width", self.w_door_w)
-        f.addRow(QLabel("Doors and windows in this wall"))
-        f.addRow(self.op_list)
-        f.addRow(op_row)
-        f.addRow(self.op_form)
+        adv_w = QWidget()
+        af = QFormLayout(adv_w)
+        af.setContentsMargins(0, 0, 0, 0)
+        af.addRow("Span along wall", run_row)
+        af.addRow("Custom loss (5 GHz)", self.w_loss)
+        af.addRow("", self.w_loss_hint)
+        af.addRow("", self.w_outer)
+        af.addRow("Door position", self.w_door_at)
+        af.addRow("Door width", self.w_door_w)
+        af.addRow(QLabel("All doors & windows in this wall"))
+        af.addRow(self.op_list)
+        af.addRow(op_row)
+        af.addRow(self.op_form)
+        f.addRow(_collapsible("More wall, door and window options", adv_w, expanded=False))
         self.op_list.currentRowChanged.connect(self._op_selected)
         self.op_add_door.clicked.connect(lambda: self._add_op("door"))
         self.op_add_win.clicked.connect(lambda: self._add_op("window"))
@@ -2395,20 +2679,24 @@ class SiteWindow(QWidget):
         self.o_loss = _spin(0, 400, 0.5, " dB/m", 1)
         self.o_loss.setToolTip("What each metre of path through it takes away at 5 GHz (one obstacle never\n"
                                f"takes more than {ws.OBSTACLE_MAX_LOSS:g} dB: the signal also bends round it).")
-        f.addRow("Kind", self.o_kind)
-        f.addRow("From the left", self.o_x)
-        f.addRow("From the front", self.o_y)
-        f.addRow("Size along width", self.o_w)
-        f.addRow("Size along depth", self.o_d)
+        f.addRow("Item", self.o_kind)
+        f.addRow("Left", self.o_x)
+        f.addRow("Front", self.o_y)
+        f.addRow("Width", self.o_w)
+        f.addRow("Depth", self.o_d)
         f.addRow("Height", self.o_h)
         self.o_z0 = _spin(0.0, ws.MAX_HEIGHT, 0.1, " m", 2)
         self.o_z0.setToolTip("How high its bottom is above the floor (upper cabinets, a TV on the wall)")
-        f.addRow("Raised by", self.o_z0)
         self.o_hint = QLabel()
         self.o_hint.setObjectName("muted")
         self.o_hint.setWordWrap(True)
-        f.addRow("Loss at 5 GHz", self.o_loss)
-        f.addRow("", self.o_hint)
+        adv_o = QWidget()
+        ao = QFormLayout(adv_o)
+        ao.setContentsMargins(0, 0, 0, 0)
+        ao.addRow("Raised off floor", self.o_z0)
+        ao.addRow("Signal loss (5 GHz)", self.o_loss)
+        ao.addRow("", self.o_hint)
+        f.addRow(_collapsible("Height off floor and signal loss", adv_o, expanded=False))
         for w in (self.o_x, self.o_y, self.o_w, self.o_d, self.o_h, self.o_loss, self.o_z0):
             w.valueChanged.connect(self._obs_edited)
         self.o_kind.currentIndexChanged.connect(self._obs_kind_changed)
@@ -2416,21 +2704,66 @@ class SiteWindow(QWidget):
 
     def _aps_box(self) -> QGroupBox:
         box, self.ap_list, self.ap_del, self.ap_form, f = self._list_box(
-            "Access points", "Add access point", self._ap_selected, self._add_ap, self._del_ap)
+            "Access points (drag in 3D to move)", "+ Add AP", self._ap_selected, self._add_ap, self._del_ap)
+        # Hardware model picker + live product image preview
+        hw_row = QHBoxLayout()
+        hw_row.setSpacing(8)
+        self.a_preview = QLabel()
+        self.a_preview.setFixedSize(56, 56)
+        self.a_preview.setAlignment(Qt.AlignCenter)
+        tk = T.tokens()
+        self.a_preview.setStyleSheet(
+            f"QLabel {{ background: {tk.N(2).name()}; border: 1px solid {tk.card_border.name()}; border-radius: 8px; }}")
+        hw_right = QVBoxLayout()
+        hw_right.setContentsMargins(0, 0, 0, 0)
+        hw_right.setSpacing(4)
+        self.a_model = _combo([(k, m.title) for k, m in ws.AP_MODELS.items()])
+        self.a_model.setToolTip("Pick an enterprise AP model (e.g. Ruckus H350, Cisco Meraki MR46) to show its real "
+                                "image in 3D and apply its antenna mount type.")
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(4)
+        self.a_photo = QPushButton("Photo…")
+        self.a_photo.setToolTip("Load your own PNG/JPG product photo for this AP")
+        self.a_photo_clear = QPushButton("Reset")
+        self.a_photo_clear.setToolTip("Clear custom photo and use the model's built-in image")
+        self.a_apply_all = QPushButton("All APs")
+        self.a_apply_all.setToolTip("Apply this AP model (and custom photo) to every one of your APs on this floor")
+        btn_row.addWidget(self.a_photo)
+        btn_row.addWidget(self.a_photo_clear)
+        btn_row.addWidget(self.a_apply_all)
+        btn_row.addStretch(1)
+        hw_right.addWidget(self.a_model)
+        hw_right.addLayout(btn_row)
+        hw_row.addWidget(self.a_preview)
+        hw_row.addLayout(hw_right, 1)
+        self.a_model_note = QLabel()
+        self.a_model_note.setWordWrap(True)
+        self.a_model_note.setProperty("role", "caption")
+        f.addRow(hw_row)
+        f.addRow(self.a_model_note)
+
         self.a_x = _spin(0, ws.MAX_SIDE, 0.25, " m", 2)
         self.a_y = _spin(0, ws.MAX_SIDE, 0.25, " m", 2)
         self.a_z = _spin(0, ws.MAX_HEIGHT, 0.1, " m", 2)
-        self.a_on = QCheckBox("Transmitting")
-        self.a_neigh = QCheckBox("Neighbours' network")
-        self.a_neigh.setToolTip("Not your network: it takes airtime and adds interference on its channels,\n"
-                                "your devices never connect to it.")
-        f.addRow("From the left", self.a_x)
-        f.addRow("From the front", self.a_y)
-        f.addRow("Mounting height", self.a_z)
+        self.a_mount = _combo(list(ws.ANTENNA_MOUNTS.items()))
+        self.a_mount.setToolTip("How the AP is mounted: Ceiling AP aims downward, Desk / Dipole radiates sideways.")
+        self.a_on = QCheckBox("Wi-Fi enabled")
+        self.a_neigh = QCheckBox("Neighbour's Wi-Fi (interferes only)")
+        self.a_neigh.setToolTip("Mark as a neighbouring router so your phone will not connect to it.")
+        f.addRow("Left (m)", self.a_x)
+        f.addRow("Front (m)", self.a_y)
+        f.addRow("Mount height", self.a_z)
+        f.addRow("Mount type", self.a_mount)
+        f.addRow("", self.a_on)
+        adv_ap = QWidget()
+        av = QVBoxLayout(adv_ap)
+        av.setContentsMargins(0, 0, 0, 0)
+        av.setSpacing(6)
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
-        for col, head in enumerate(("Radio", "Channel", "Width", "EIRP")):
+        for col, head in enumerate(("Band", "Channel", "Width", "Power")):
             lb = QLabel(head)
             lb.setProperty("role", "caption")
             grid.addWidget(lb, 0, col)
@@ -2443,9 +2776,8 @@ class SiteWindow(QWidget):
                 c.setMinimumContentsLength(4)
             pw = _spin(0, 36, 1, " dBm", 0)
             pw.setToolTip(ws.LEGAL_NOTE[b])
-            ch.setToolTip("Auto: the planner's channels in turn (1, 6, 11 at 2.4 GHz; one 80 MHz block after the "
-                          "other at 5 and 6 GHz).\nDFS: the access point listens for radar and may change channel.")
-            wd.setToolTip("Wider channels are faster but there are fewer of them: more access points end up sharing")
+            ch.setToolTip("Auto picks non-overlapping channels automatically.")
+            wd.setToolTip("Wider channels are faster but fewer non-overlapping channels fit.")
             for c_, w_ in enumerate((chk, ch, wd, pw)):
                 grid.addWidget(w_, row, c_)
             chk.toggled.connect(lambda _on, b=b: self._radio_edited(b))
@@ -2453,11 +2785,16 @@ class SiteWindow(QWidget):
             wd.currentIndexChanged.connect(lambda _i, b=b: self._radio_edited(b))
             pw.valueChanged.connect(lambda _v, b=b: self._radio_edited(b))
             self.radio_rows[b] = (chk, ch, wd, pw)
-        f.addRow(grid)
-        f.addRow("", self.a_on)
-        f.addRow("", self.a_neigh)
+        av.addLayout(grid)
+        av.addWidget(self.a_neigh)
+        f.addRow(_collapsible("Channel, power and bands (Advanced)", adv_ap, expanded=False))
+        self.a_model.currentIndexChanged.connect(self._ap_model_changed)
+        self.a_photo.clicked.connect(self._pick_ap_photo)
+        self.a_photo_clear.clicked.connect(self._clear_ap_photo)
+        self.a_apply_all.clicked.connect(self._apply_model_to_all)
         for w in (self.a_x, self.a_y, self.a_z):
             w.valueChanged.connect(self._ap_edited)
+        self.a_mount.currentIndexChanged.connect(self._ap_edited)
         self.a_on.toggled.connect(self._ap_edited)
         self.a_neigh.toggled.connect(self._ap_edited)
         return box
@@ -2520,6 +2857,7 @@ class SiteWindow(QWidget):
             self.v_slice.setMaximum(s.height)
             self.v_slice.setValue(s.slice_z)
             _set_combo(self.v_clutter, s.clutter)
+            _set_combo(self.v_physics, s.physics)
         finally:
             self._loading = False
         self._fill_lists()
@@ -2594,6 +2932,7 @@ class SiteWindow(QWidget):
         self.problems_lbl.setVisible(bool(problems))
         self.c_plan.setText(self.channel_plan_text())
         self._sync_map_controls()
+        self._update_live_health()
         self.update_spectrum()
         if save:
             self._save_timer.start()
@@ -2634,6 +2973,7 @@ class SiteWindow(QWidget):
             return
         self.site.slice_z = self.v_slice.value()
         self.site.clutter = self.v_clutter.currentData()
+        self.site.physics = self.v_physics.currentData()
         self._refresh(save=True)
 
     # .......................................................... walls
@@ -2911,6 +3251,88 @@ class SiteWindow(QWidget):
             self._refresh(save=True)
 
     # .......................................................... access points
+    def _update_ap_preview(self, a: ws.AccessPoint | None) -> None:
+        if a is None:
+            self.a_preview.clear()
+            self.a_preview.setText("AP")
+            self.a_model_note.setText("")
+            self.a_photo_clear.setEnabled(False)
+            return
+        pm = ap_pixmap(a)
+        if pm is not None:
+            self.a_preview.setPixmap(pm.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.a_preview.clear()
+            self.a_preview.setText("AP")
+        m = ws.AP_MODELS.get(a.model, ws.AP_MODELS["generic"])
+        note = m.note
+        if a.image:
+            note = f"Custom photo: {Path(a.image).name}"
+        self.a_model_note.setText(note)
+        self.a_photo_clear.setEnabled(bool(a.image))
+
+    def _ap_model_changed(self) -> None:
+        row = self.ap_list.currentRow()
+        if self._loading or not 0 <= row < len(self.site.aps):
+            return
+        a = self.site.aps[row]
+        key = str(self.a_model.currentData() or "generic")
+        a.model = key
+        m = ws.AP_MODELS.get(key, ws.AP_MODELS["generic"])
+        a.mount = m.mount
+        if m.default_z is not None:
+            a.z = ws.clamp(m.default_z, 0.3, self.site.height - 0.1)
+        self._loading = True
+        try:
+            _set_combo(self.a_mount, a.mount)
+            self.a_z.setValue(a.z)
+            if hasattr(self, "p_model"):
+                _set_combo(self.p_model, key)
+        finally:
+            self._loading = False
+        self._update_ap_preview(a)
+        self._refresh(save=True)
+
+    def _pick_ap_photo(self) -> None:
+        row = self.ap_list.currentRow()
+        if not 0 <= row < len(self.site.aps):
+            return
+        fn, _ = QFileDialog.getOpenFileName(
+            self, "Choose AP photo", str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp *.svg);;All files (*)")
+        if not fn:
+            return
+        a = self.site.aps[row]
+        a.image = fn
+        _AP_PIXMAPS.pop(fn, None)
+        self._update_ap_preview(a)
+        self._refresh(save=True)
+
+    def _clear_ap_photo(self) -> None:
+        row = self.ap_list.currentRow()
+        if not 0 <= row < len(self.site.aps):
+            return
+        a = self.site.aps[row]
+        a.image = ""
+        self._update_ap_preview(a)
+        self._refresh(save=True)
+
+    def _apply_model_to_all(self) -> None:
+        row = self.ap_list.currentRow()
+        if not 0 <= row < len(self.site.aps):
+            return
+        src = self.site.aps[row]
+        m = ws.AP_MODELS.get(src.model, ws.AP_MODELS["generic"])
+        for a in self.site.aps:
+            if a.neighbour:
+                continue
+            a.model = src.model
+            a.image = src.image
+            a.mount = m.mount
+        if hasattr(self, "p_model"):
+            _set_combo(self.p_model, src.model)
+        self._refresh(save=True)
+
     def _ap_selected(self, row: int) -> None:
         ok = 0 <= row < len(self.site.aps)
         self.ap_form.setEnabled(ok)
@@ -2919,22 +3341,26 @@ class SiteWindow(QWidget):
         if hasattr(self, "spectrum"):
             self._spec_timer.start()
         if not ok:
+            self._update_ap_preview(None)
             return
         a = self.site.aps[row]
         self._loading = True
         try:
+            _set_combo(self.a_model, a.model)
             self.a_x.setMaximum(self.site.width)
             self.a_y.setMaximum(self.site.depth)
             self.a_z.setMaximum(self.site.height)
             self.a_x.setValue(a.x)
             self.a_y.setValue(a.y)
             self.a_z.setValue(a.z)
+            _set_combo(self.a_mount, a.mount)
             self.a_on.setChecked(a.enabled)
             self.a_neigh.setChecked(a.neighbour)
             for band in ws.BANDS:
                 self._fill_radio_row(a, row, band)
         finally:
             self._loading = False
+        self._update_ap_preview(a)
 
     def _ap_picked(self, idx: int) -> None:
         self.ap_list.setCurrentRow(idx)
@@ -2945,6 +3371,7 @@ class SiteWindow(QWidget):
             return
         a = self.site.aps[row]
         a.x, a.y, a.z = self.a_x.value(), self.a_y.value(), self.a_z.value()
+        a.mount = self.a_mount.currentData()
         a.enabled, a.neighbour = self.a_on.isChecked(), self.a_neigh.isChecked()
         self._refresh(save=True)
 
@@ -2957,58 +3384,74 @@ class SiteWindow(QWidget):
             self.a_x.setValue(a.x)
             self.a_y.setValue(a.y)
             self._loading = False
+        self._update_live_health()
         self._save_timer.start()
 
     # ---------------------------------------------------------------- the access point planner
     def _plan_box(self) -> QGroupBox:
-        box = QGroupBox("Plan access points")
+        box = QGroupBox("Auto-plan options")
         v = QVBoxLayout(box)
-        intro = QLabel("How many access points the floor needs, and where: every spot in the colour you pick, "
-                       "with channels so that none of them disturbs another.")
-        intro.setWordWrap(True)
-        intro.setProperty("role", "caption")
-        v.addWidget(intro)
+        v.setSpacing(6)
+        self.p_result = QLabel()
+        self.p_result.setWordWrap(True)
+        self.p_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.p_result.setVisible(False)
+        v.addWidget(self.p_result)
+        adv = QWidget()
+        av = QVBoxLayout(adv)
+        av.setContentsMargins(0, 0, 0, 0)
+        av.setSpacing(6)
+        self.p_perfect = QPushButton("Make Whole Floor Green (−55 dBm · ≥25 dB SNR)")
+        self.p_perfect.setStyleSheet(
+            "QPushButton { background-color: #1f8f45; color: #ffffff; font-weight: 600; "
+            "padding: 6px 10px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background-color: #23a046; }"
+            "QPushButton:pressed { background-color: #167335; }")
+        self.p_perfect.clicked.connect(lambda: self.perfect_green_floor())
+        av.addWidget(self.p_perfect)
         f = QFormLayout()
         f.setContentsMargins(0, 0, 0, 0)
+        self.p_model = _combo([(k, m.title) for k, m in ws.AP_MODELS.items()])
+        self.p_model.setToolTip("Hardware model used for newly planned access points")
         self.p_target = _combo([(t, f"{name} (−{abs(t):.0f} dBm)") for t, name in wp.TARGETS])
         _set_combo(self.p_target, -60.0)
         self.p_goal = _spin(80, 100, 1, " %", 0)
         self.p_goal.setValue(98)
-        self.p_goal.setToolTip("Share of the indoor floor that has to reach it. 100 % can take many more access\n"
-                               "points for the last corners behind a mamad wall.")
+        self.p_goal.setToolTip("Share of the indoor floor that must reach the target signal.")
+        self.p_snr = _spin(0, 40, 1, " dB", 0)
+        self.p_snr.setValue(0)
+        self.p_snr.setSpecialValueText("Off (signal only)")
+        self.p_snr.setToolTip("Minimum phone SNR/SINR across the floor (25 dB = strong high-speed Wi-Fi).")
         self.p_band = _combo([(b, ws.BAND_TITLES[b]) for b in ("5", "6", "2.4")])
-        self.p_dual = QCheckBox("Also a 2.4 GHz radio on each")
+        self.p_dual = QCheckBox("Also enable 2.4 GHz (for older devices)")
         self.p_dual.setChecked(True)
-        self.p_dual.setToolTip("For older devices. Turned down or off where it would share one of its three channels.")
         self.p_tx = _spin(5, 27, 1, " dBm", 0)
         self.p_tx.setValue(20)
-        self.p_tx.setToolTip("EIRP of each access point on the plan's band (kept under what its channel allows)")
+        self.p_tx.setToolTip("AP transmit power (20 dBm keeps phones' upload balanced).")
         self.p_z = _spin(0.5, ws.MAX_HEIGHT, 0.1, " m", 2)
         self.p_z.setValue(max(0.5, self.site.height - 0.3))
-        self.p_keep = QCheckBox("Keep my access points and add to them")
-        f.addRow("Every spot", self.p_target)
-        f.addRow("On", self.p_goal)
+        self.p_keep = QCheckBox("Keep existing APs and add more")
+        f.addRow("AP model", self.p_model)
+        f.addRow("Target signal", self.p_target)
+        f.addRow("Floor coverage", self.p_goal)
+        f.addRow("Min SNR", self.p_snr)
         f.addRow("Band", self.p_band)
         f.addRow("Power", self.p_tx)
-        f.addRow("Mounting height", self.p_z)
+        f.addRow("Mount height", self.p_z)
         f.addRow("", self.p_dual)
         f.addRow("", self.p_keep)
-        v.addLayout(f)
+        av.addLayout(f)
         row = QHBoxLayout()
-        self.p_run = QPushButton("Plan")
-        self.p_run.setProperty("role", "primary")
-        self.p_run.clicked.connect(self.plan_aps)
+        self.p_run = QPushButton("Run custom plan")
+        self.p_run.clicked.connect(lambda: self.plan_aps())
         self.p_undo = QPushButton("Undo plan")
         self.p_undo.setEnabled(False)
         self.p_undo.clicked.connect(self.undo_plan)
         row.addWidget(self.p_run)
         row.addWidget(self.p_undo)
         row.addStretch(1)
-        v.addLayout(row)
-        self.p_result = QLabel()
-        self.p_result.setWordWrap(True)
-        self.p_result.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        v.addWidget(self.p_result)
+        av.addLayout(row)
+        v.addWidget(_collapsible("Custom plan settings", adv, expanded=False))
         self._plan_undo: list | None = None
         return box
 
@@ -3016,14 +3459,14 @@ class SiteWindow(QWidget):
         return wp.PlanOptions(target_dbm=float(self.p_target.currentData()), goal_pct=float(self.p_goal.value()),
                               band=str(self.p_band.currentData()), dual_band=self.p_dual.isChecked(),
                               tx_dbm=float(self.p_tx.value()), height=float(self.p_z.value()),
-                              keep=self.p_keep.isChecked())
+                              keep=self.p_keep.isChecked(), min_sinr_db=float(self.p_snr.value()),
+                              model=str(self.p_model.currentData() or "generic"))
 
-    def plan_aps(self, show_progress: bool = True) -> wp.Plan | None:
-        """Run the planner and put its access points on the site (the old ones can come back with Undo)."""
+    def _apply_plan(self, runner, title: str, show_progress: bool = True) -> wp.Plan | None:
         dlg = None
         if show_progress:
-            dlg = QProgressDialog("Planning the access points…", "Stop", 0, 100, self)
-            dlg.setWindowTitle("Plan access points")
+            dlg = QProgressDialog(f"{title}…", "Stop", 0, 100, self)
+            dlg.setWindowTitle(title)
             dlg.setWindowModality(Qt.WindowModal)
             dlg.setMinimumDuration(300)
 
@@ -3037,7 +3480,7 @@ class SiteWindow(QWidget):
 
         before = [ws.AccessPoint.from_dict(a.to_dict()) for a in self.site.aps]
         try:
-            result = wp.plan(self.site, self.plan_options(), progress)
+            result = runner(progress)
         except InterruptedError:
             self.p_result.setText("Stopped: nothing was changed.")
             return None
@@ -3050,10 +3493,39 @@ class SiteWindow(QWidget):
         self._plan_undo = before
         self.site.aps = result.aps
         self.p_undo.setEnabled(True)
+        self.r_undo.setEnabled(True)
         self.p_result.setText(result.summary())
+        self.p_result.setVisible(True)
+        ok_mark = "✓" if result.covered_pct >= 99.5 and result.uplink_ok_pct >= 99.5 else "•"
+        self.r_perfect_status.setText(
+            f"{ok_mark} {result.count} AP{'s' if result.count != 1 else ''} ({result.width} MHz) · "
+            f"{result.covered_pct:.1f} % ≥ −{abs(result.target_dbm):.0f} dBm · "
+            f"worst −{abs(result.min_rssi_dbm):.1f} dBm / {result.min_uplink_snr_db:.1f} dB SNR")
+        self.r_perfect_status.setVisible(True)
         self._fill_lists()
         self._refresh(save=True)
         return result
+
+    def plan_aps(self, show_progress: bool = True) -> wp.Plan | None:
+        """Run the planner and put its access points on the site (the old ones can come back with Undo)."""
+        opts = self.plan_options()
+        return self._apply_plan(lambda cb: wp.plan(self.site, opts, cb), "Plan access points", show_progress)
+
+    def perfect_green_floor(self, show_progress: bool = True) -> wp.Plan | None:
+        """One-click Perfect Green Floor: align APs for >= -55 dBm RSSI and >= 25 dB bidirectional SNR everywhere."""
+        _set_combo(self.p_target, wp.PERFECT_TARGET_DBM)
+        self.p_goal.setValue(100)
+        self.p_snr.setValue(wp.PERFECT_MIN_SINR_DB)
+        self.p_tx.setValue(20)
+        band = str(self.p_band.currentData())
+        dual = self.p_dual.isChecked()
+        height = float(self.p_z.value())
+        keep = self.p_keep.isChecked()
+        model = str(self.p_model.currentData() or "generic")
+        return self._apply_plan(
+            lambda cb: wp.plan_perfect_green(self.site, band=band, dual_band=dual, height=height, keep=keep,
+                                             progress=cb, model=model),
+            "Perfect green floor (−55 dBm · ≥25 dB SNR)", show_progress)
 
     def undo_plan(self) -> None:
         if self._plan_undo is None:
@@ -3061,7 +3533,11 @@ class SiteWindow(QWidget):
         self.site.aps = self._plan_undo
         self._plan_undo = None
         self.p_undo.setEnabled(False)
+        self.r_undo.setEnabled(False)
         self.p_result.setText("Your access points are back as they were.")
+        self.p_result.setVisible(True)
+        self.r_perfect_status.setText("")
+        self.r_perfect_status.setVisible(False)
         self._fill_lists()
         self._refresh(save=True)
 

@@ -66,17 +66,25 @@ def test_wall_costs_its_material_and_only_when_crossed():
     s = box(ws.Partition("x", 50.0, material="concrete"))
     ap = ws.AccessPoint("AP1", 2.0, 5.0, 2.0)
     same_side, other_side = (4.0, 5.0, 1.0), (8.0, 5.0, 1.0)
+    normal_side = (8.0, 5.0, 2.0)                                   # 0 deg normal incidence
     assert s.wall_loss((ap.x, ap.y, ap.z), same_side, "5") == 0.0
-    assert s.wall_loss((ap.x, ap.y, ap.z), other_side, "5") == 18.0
-    assert s.wall_loss((ap.x, ap.y, ap.z), other_side, "2.4") == 12.0
+    assert s.wall_loss((ap.x, ap.y, ap.z), normal_side, "5") == pytest.approx(18.0)
+    assert s.wall_loss((ap.x, ap.y, ap.z), normal_side, "2.4") == pytest.approx(12.0)
+    # oblique incidence (9.5 deg off normal) adds Fresnel + Snell excess loss over 18.0 dB
+    assert s.wall_loss((ap.x, ap.y, ap.z), other_side, "5") > 18.0
     free = box()
-    assert free.rssi(ap, other_side) - s.rssi(ap, other_side) == pytest.approx(18.0)
+    assert free.rssi(ap, normal_side) - s.rssi(ap, normal_side) == pytest.approx(18.0)
+    s.physics = "simple"
+    assert s.wall_loss((ap.x, ap.y, ap.z), other_side, "5") == 18.0
 
 
 def test_partial_wall_is_missed_by_a_path_around_it():
     s = box(ws.Partition("x", 50.0, 0.0, 40.0, "brick"))          # runs over y = 0..4 only
-    assert s.wall_loss((2, 2, 1), (8, 2, 1), "5") == 12.0
+    # ITU-R P.526 diffraction around the free end at y=4 slightly reduces loss below 12 dB
+    assert 11.5 < s.wall_loss((2, 2, 1), (8, 2, 1), "5") < 12.0
     assert s.wall_loss((2, 8, 1), (8, 8, 1), "5") == 0.0
+    s.physics = "simple"
+    assert s.wall_loss((2, 2, 1), (8, 2, 1), "5") == 12.0
 
 
 def test_open_door_is_a_hole_closed_door_is_a_door():
@@ -84,10 +92,13 @@ def test_open_door_is_a_hole_closed_door_is_a_door():
     s = box(wall)
     a, through_door, beside = (2, 5, 1), (8, 5, 1), (8, 9, 1)
     assert s.crossings(a, through_door, "5") == [((5.0, 5.0, 1.0), 0.0, "Open door")]
-    assert s.wall_loss(a, beside, "5") == 18.0                     # misses the door: through the concrete
+    assert s.wall_loss(a, beside, "5") > 17.0                      # misses the door: through oblique concrete
     wall.door.open = False
     assert s.crossings(a, through_door, "5")[0][1:] == (ws.DOOR_LOSS["5"], "Closed door")
-    assert s.wall_loss((2, 5, 2.9), (8, 5, 2.9), "5") == 18.0      # above the door: concrete again
+    assert s.wall_loss((2, 5, 2.9), (8, 5, 2.9), "5") > 14.0       # above the door: concrete (with lintel diffraction)
+    s.physics = "simple"
+    assert s.wall_loss(a, beside, "5") == 18.0
+    assert s.wall_loss((2, 5, 2.9), (8, 5, 2.9), "5") == 18.0
 
 
 def test_crossings_are_ordered_from_the_access_point():

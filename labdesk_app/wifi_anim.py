@@ -58,13 +58,16 @@ class Flow:
         self.ap, self.phone = ap, tuple(phone)
         a = (ap.x, ap.y, ap.z)
         self.dist = max(math.dist(a, self.phone), 0.05)
+        full = getattr(site, "physics", "full") == "full"
+        self.freq = ws.emitter_freq_mhz(ap) if full else ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])
+        self.gain = ws.antenna_gain_db(getattr(ap, "mount", "ceiling"), self.phone[2] - ap.z, self.dist) if full else 0.0
         # crossings as (fraction along AP -> phone, loss)
         self.cross = []
-        for pt, loss, _what in site.crossings(a, self.phone, ap.band, walls):
+        for pt, loss, _what in site.crossings(a, self.phone, ap.band, walls, self.freq):
             f = math.dist(a, pt) / self.dist
             self.cross.append((f, loss))
         self.site = site
-        down = ap.tx_dbm - site.path_loss(self.dist, ap.band) - sum(c[1] for c in self.cross)
+        down = ap.tx_dbm + self.gain - site.path_loss(self.dist, ap.band, self.freq) - sum(c[1] for c in self.cross)
         self.link = wl.link(site, down, ap, interference_dbm)
         rate_down = self.link.rate_hi if self.link else 0.0
         top = wl.RATE_2SS[self.link.width][-1]
@@ -79,9 +82,9 @@ class Flow:
         d = max(f * self.dist, 0.1)
         if not up:
             lost = sum(loss for c, loss in self.cross if c <= f)
-            return self.ap.tx_dbm - self.site.path_loss(d, self.ap.band) - lost
+            return self.ap.tx_dbm + self.gain - self.site.path_loss(d, self.ap.band, self.freq) - lost
         lost = sum(loss for c, loss in self.cross if c >= 1.0 - f)
-        return self.client_eirp - self.site.path_loss(d, self.ap.band) - lost
+        return self.client_eirp + self.gain - self.site.path_loss(d, self.ap.band, self.freq) - lost
 
     def _one(self, i: int, born: float, now: float, up: bool) -> Packet | None:
         f = (now - born) * PACKET_SPEED / self.dist
@@ -215,8 +218,8 @@ def phone_reading(site: ws.Site, pt: tuple, band: str | None = None, walls=None)
         rd = wi.reading(site, pt, b, walls)
         if rd.serving is None or rd.signal < PHONE_FLOOR_DBM:
             continue
-        lk = wl.link(site, rd.signal, rd.serving, rd.interference)
-        speed = lk.rate_hi if lk is not None else 0.0
+        lk = wl.link(site, rd.signal, rd.serving, rd.interference, len(rd.sharing))
+        speed = lk.mac_mbps if lk is not None and lk.mac_mbps > 0 else (lk.rate_hi if lk is not None else 0.0)
         if speed > fast or (speed == fast and rd.sinr > best.sinr):
             best, fast = rd, speed
     return best

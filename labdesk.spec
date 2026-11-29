@@ -16,6 +16,7 @@ datas = [
     (os.path.join(ROOT, "templates"), "templates"),
     (os.path.join(ROOT, "labdesk.svg"), "."),
     (os.path.join(ROOT, "labdesk_app", "ui", "icons"), os.path.join("labdesk_app", "ui", "icons")),
+    (os.path.join(ROOT, "labdesk_app", "ui", "ap_models"), os.path.join("labdesk_app", "ui", "ap_models")),
     (os.path.join(ROOT, "labdesk_app", "rooms"), os.path.join("labdesk_app", "rooms")),
 ]
 if os.path.exists(os.path.join(ROOT, "BUILD_INFO")):

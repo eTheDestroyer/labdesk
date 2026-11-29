@@ -55,8 +55,14 @@ def test_a_window_counts_only_between_its_sill_and_its_head():
     wall = ws.MATERIALS["concrete_20"].loss[1]
     glass = ws.FILLS["double_glazing"].loss[1]
     assert s.wall_loss((2, 5, 1.5), (8, 5, 1.5), "5") == pytest.approx(glass)       # through the pane
-    assert s.wall_loss((2, 5, 0.5), (8, 5, 0.5), "5") == pytest.approx(wall)        # under the sill
-    assert s.wall_loss((2, 5, 2.5), (8, 5, 2.5), "5") == pytest.approx(wall)        # over the head
+    # under the sill / over the head: concrete with ITU-R P.526 sill diffraction (much higher than glass, below solid)
+    under = s.wall_loss((2, 5, 0.5), (8, 5, 0.5), "5")
+    over = s.wall_loss((2, 5, 2.5), (8, 5, 2.5), "5")
+    assert glass + 15.0 < under < wall and glass + 15.0 < over < wall
+    s.physics = "simple"
+    assert s.wall_loss((2, 5, 0.5), (8, 5, 0.5), "5") == pytest.approx(wall)        # legacy straight-line: exact wall
+    assert s.wall_loss((2, 5, 2.5), (8, 5, 2.5), "5") == pytest.approx(wall)
+    s.physics = "full"
     s.partitions[0].openings[0].shutter = "closed"                                  # trisim down
     assert s.wall_loss((2, 5, 1.5), (8, 5, 1.5), "5") == pytest.approx(glass + ws.SHUTTERS["closed"].loss[1])
     s.partitions[0].openings[0].open = True                                         # sash open: shutter still there
@@ -79,7 +85,7 @@ def test_several_doors_in_one_wall_and_overlaps_are_reported():
 
 def test_three_bands_and_the_israeli_limits():
     s = ws.Site(10, 10, 3, clutter="open")
-    assert s.path_loss(1.0, "6") == pytest.approx(20 * math.log10(6185) - 27.55)
+    assert s.path_loss(1.0, "6") == pytest.approx(20 * math.log10(6185) + ws.FSPL_CONST)
     assert s.path_loss(1.0, "6") > s.path_loss(1.0, "5") > s.path_loss(1.0, "2.4")
     s.partitions = [ws.Partition("x", 50.0, material="mamad_25")]
     for band in ws.BANDS:

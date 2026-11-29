@@ -447,34 +447,42 @@ def field_grid(width: float, depth: float, height: float, budget: int = GPU_VOXE
             max(4, min(max_side, round(h / cell))))
 
 
+_MOUNT_CODE = {"ceiling": 0.0, "omni": 1.0, "isotropic": 2.0}
+
+
 def field_tables(site, band: str | None = None) -> tuple:
     """The radio model of a site packed for the field shader: ``(texels, n_ap, n_wall, n_obstacle)`` with
     ``texels`` a float32 array of RGBA rows, in this order:
 
-    * access point (2 texels): (x, y, z, EIRP), (loss at 1 m, clutter exponent, band index 0 / 1 / 2, 0);
-    * wall (3 texels): (axis 0 = x / 1 = y, position, run from, run to), (loss at 2.4, 5, 6 GHz, 0),
-      (index of its first opening texel, number of openings, 0, 0);
+    * access point (2 texels): (x, y, z, EIRP), (loss at 1 m, clutter exponent, band index 0 / 1 / 2, mount code);
+    * wall (3 texels): (axis 0 = x / 1 = y, position, run from, run to), (loss at 2.4, 5, 6 GHz, eps_r),
+      (index of its first opening texel, number of openings, free_b0, free_b1);
     * obstacle (4 texels): (x0, y0, z0, 0), (x1, y1, z1, 0), (dB/m at 2.4, 5, 6, 0), (cap at 2.4, 5, 6, 0);
-    * opening (2 texels, after the obstacles): (run from, run to, sill, head), (loss at 2.4, 5, 6, 0).
+    * opening (2 texels, after the obstacles): (run from, run to, sill, head), (loss at 2.4, 5, 6, eps_r).
 
     Only the radios that transmit (on ``band``, None = every band; never the neighbours' networks) and the
     obstacles that take something away are listed.  The numbers
     are the ones ``Site.rssi`` uses (band index = ``wifi_site.bi``)."""
     n = ws.CLUTTER.get(site.clutter, ws.CLUTTER["light"])[1]
+    full = getattr(site, "physics", "full") == "full"
+    const = ws.FSPL_CONST if full else -27.55
     rows: list = []
     aps = site.emitters(band) if hasattr(site, "emitters") else [ap for ap in site.aps if ap.enabled]
     for ap in aps:
-        ref = 20.0 * math.log10(ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])) - 27.55
-        rows += [(ap.x, ap.y, ap.z, ap.tx_dbm), (ref, n, float(ws.bi(ap.band)), 0.0)]
+        freq = ws.emitter_freq_mhz(ap) if full else ws.BAND_MHZ.get(ap.band, ws.BAND_MHZ["5"])
+        ref = 20.0 * math.log10(freq) + const
+        mcode = _MOUNT_CODE.get(getattr(ap, "mount", "ceiling"), 0.0)
+        rows += [(ap.x, ap.y, ap.z, ap.tx_dbm), (ref, n, float(ws.bi(ap.band)), mcode)]
     walls = site.walls()
     obstacles = [o for o in site.obstacles if any(c > 0 for c in o.losses()[1]) and any(m > 0 for m in o.losses()[0])]
     first_hole = len(rows) + 3 * len(walls) + 4 * len(obstacles)
     hole_rows: list = []
     for w in walls:
-        rows += [(0.0 if w.axis == "x" else 1.0, w.a, w.b0, w.b1), (*w.loss, 0.0),
-                 (float(first_hole + len(hole_rows)), float(len(w.holes)), 0.0, 0.0)]
+        rows += [(0.0 if w.axis == "x" else 1.0, w.a, w.b0, w.b1), (*w.loss, float(getattr(w, "eps_r", 4.0))),
+                 (float(first_hole + len(hole_rows)), float(len(w.holes)),
+                  1.0 if getattr(w, "free_b0", False) else 0.0, 1.0 if getattr(w, "free_b1", False) else 0.0)]
         for h in w.holes:
-            hole_rows += [(h.d0, h.d1, h.z0, h.z1), (*h.loss, 0.0)]
+            hole_rows += [(h.d0, h.d1, h.z0, h.z1), (*h.loss, float(getattr(h, "eps_r", 1.0)))]
     for o in obstacles:
         per_m, cap = o.losses()
         rows += [(o.x, o.y, o.z0, 0.0), (o.x + o.w, o.y + o.d, o.z0 + o.h, 0.0), (*per_m, 0.0), (*cap, 0.0)]
@@ -642,13 +650,69 @@ void main(){ gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 
 """
 
 # The radio field itself, one horizontal layer of voxels per draw: the model of wifi_site.Site.rssi (free-space
-# loss at 1 m, a clutter exponent beyond 1 m, a loss per wall / door crossed on the straight line, dB per metre
-# inside an obstacle, capped), strongest access point wins.  The model comes packed by field_tables().
+# loss at 1 m, a clutter exponent beyond 1 m, 3D antenna pattern, ITU-R P.2040-3 oblique Fresnel wall loss,
+# ITU-R P.526-15 knife-edge diffraction through openings and around free wall ends, obstacle loss), strongest
+# access point wins.  The model comes packed by field_tables().
 FIELD_FS = """#version 330 core
 out vec4 frag;
-uniform sampler2D geo; uniform int nAp; uniform int nWall; uniform int nObs;
+uniform sampler2D geo; uniform int nAp; uniform int nWall; uniform int nObs; uniform int fullRf;
 uniform vec3 size; uniform vec3 res; uniform float layer;
+const float LOG10_INV = 0.3010299956639812;
+const float HALF_PI = 1.5707963267948966;
 vec4 G(int i){ return texelFetch(geo, ivec2(i %% %(row)d, i / %(row)d), 0); }
+float log10f(float x){ return log2(x) * LOG10_INV; }
+float plTerm(float dist, float n){
+  float d = max(dist, 0.1);
+  return 10.0 * (d > 1.0 ? n : 2.0) * log10f(d);
+}
+float antGain(float mcode, float dz, float dist){
+  if (mcode > 1.5 || dist <= 1e-6) return 0.0;
+  float s = clamp(dz / dist, -1.0, 1.0);
+  if (mcode > 0.5) {
+    float c = sqrt(max(0.0, 1.0 - s * s));
+    if (c < 1e-4) return -12.0;
+    float e = abs(cos(HALF_PI * s)) / c;
+    return max(-12.0, 20.0 * log10f(max(e, 1e-4)));
+  }
+  if (s <= 0.0) { float u = 1.0 + s; return -1.5 * u * u; }
+  return -1.5 - 6.5 * s;
+}
+float obliqueLoss(float loss0, float epsr, float cosTh){
+  if (loss0 <= 0.0 || epsr <= 1.001 || cosTh >= 0.999999) return loss0;
+  float c = max(cosTh, 0.20);
+  float sin2 = 1.0 - c * c;
+  float cosT = sqrt(max(1e-6, 1.0 - sin2 / epsr));
+  float g = sqrt(max(1e-6, epsr - sin2));
+  float rTe = (c - g) / (c + g);
+  float rTm = (epsr * c - g) / (epsr * c + g);
+  float Rte = rTe * rTe, Rtm = rTm * rTm;
+  float Tth = 0.5 * ((1.0 - Rte) / (1.0 + Rte) + (1.0 - Rtm) / (1.0 + Rtm));
+  float sq = sqrt(epsr), r0 = (1.0 - sq) / (1.0 + sq), R0 = r0 * r0;
+  float T0 = (1.0 - R0) / (1.0 + R0);
+  float lRefl0 = -10.0 * log10f(max(T0, 1e-6));
+  float dlF = max(0.0, -10.0 * log10f(max(Tth / max(T0, 1e-6), 1e-6)));
+  float lAbs0 = max(0.0, loss0 - lRefl0);
+  float ex = lAbs0 * (1.0 / cosT - 1.0) + dlF;
+  return loss0 + min(ex, min(12.0, 0.75 * loss0));
+}
+float knifeEdge(float dd, float lam){
+  float nu = sqrt(max(0.0, 4.0 * dd / max(lam, 1e-6)));
+  float v = nu - 0.1;
+  return 6.9 + 20.0 * log10f(sqrt(v * v + 1.0) + v);
+}
+vec2 excessPath(vec3 a, vec3 q, vec3 b, float dist){
+  vec3 u1 = q - a, u2 = b - q;
+  float d1 = length(u1), d2 = length(u2), dDiff = d1 + d2;
+  float dt = dot(u1, u2), den = max(dDiff + dist, 1e-12);
+  float dd;
+  if (dt >= 0.0) {
+    vec3 cr = cross(u1, u2);
+    dd = 2.0 * dot(cr, cr) / (den * max(d1 * d2 + dt, 1e-12));
+  } else {
+    dd = 2.0 * (d1 * d2 - dt) / den;
+  }
+  return vec2(dDiff, max(0.0, dd));
+}
 void main(){
   vec3 p = vec3(gl_FragCoord.xy, layer + 0.5) * size / res;          // the voxel centre, metres
   int w0 = 2 * nAp, o0 = w0 + 3 * nWall;
@@ -656,8 +720,11 @@ void main(){
   for (int k = 0; k < nAp; k++) {
     vec4 A = G(2 * k), B = G(2 * k + 1);
     vec3 a = A.xyz;
-    float dist = distance(a, p), d = max(dist, 0.1);
-    float loss = B.x + 10.0 * (d > 1.0 ? B.y : 2.0) * log2(d) * 0.30102999566;
+    float dist = distance(a, p);
+    float plDir = plTerm(dist, B.y);
+    float loss = B.x + plDir;
+    float gain = fullRf > 0 ? antGain(B.w, p.z - a.z, dist) : 0.0;
+    float lam = fullRf > 0 ? 299.792458 / pow(10.0, (B.x - (%(fspl)f)) * 0.05) : 0.055;
     int band = int(B.z + 0.5);
     for (int i = 0; i < nWall; i++) {
       vec4 W = G(w0 + 3 * i);
@@ -666,12 +733,56 @@ void main(){
       if (da * db >= 0.0) continue;                                    // both ends on one side
       float t = da / (da - db), run = a[along] + (p[along] - a[along]) * t;
       if (run < W.z || run > W.w) continue;
-      float z = a.z + (p.z - a.z) * t, here = G(w0 + 3 * i + 1)[band];
+      float z = a.z + (p.z - a.z) * t;
+      vec4 WL = G(w0 + 3 * i + 1);
       vec4 R = G(w0 + 3 * i + 2);
       int first = int(R.x + 0.5), cnt = int(R.y + 0.5);
+      float cosTh = abs(p[ax] - a[ax]) / max(dist, 1e-9);
+      bool inHole = false;
+      float here = WL[band];
       for (int j = 0; j < cnt; j++) {                                  // openings never overlap: first match
         vec4 H = G(first + 2 * j);
-        if (run >= H.x && run <= H.y && z >= H.z && z <= H.w) { here = G(first + 2 * j + 1)[band]; break; }
+        if (run >= H.x && run <= H.y && z >= H.z && z <= H.w) {
+          vec4 HL = G(first + 2 * j + 1);
+          here = fullRf > 0 ? obliqueLoss(HL[band], HL.w, cosTh) : HL[band];
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole && fullRf > 0) {
+        float lSolid = obliqueLoss(WL[band], WL.w, cosTh);
+        bool hasDiff = (cnt > 0 || R.z > 0.5 || R.w > 0.5);
+        if (hasDiff) {
+          float trans = pow(10.0, -0.1 * lSolid);
+          for (int j = 0; j < cnt; j++) {
+            vec4 H = G(first + 2 * j), HL = G(first + 2 * j + 1);
+            float hl = HL[band];
+            if (hl < lSolid - 0.5) {
+              float rq = clamp(run, H.x, H.y), zq = clamp(z, H.z, H.w);
+              vec3 q = ax == 0 ? vec3(W.y, rq, zq) : vec3(rq, W.y, zq);
+              vec2 ep = excessPath(a, q, p, dist);
+              float lDiff = hl + knifeEdge(ep.y, lam) + (plTerm(ep.x, B.y) - plDir);
+              trans += pow(10.0, -0.1 * lDiff);
+            }
+          }
+          if (R.z > 0.5) {
+            float zq = clamp(z, 0.0, size.z);
+            vec3 q = ax == 0 ? vec3(W.y, W.z, zq) : vec3(W.z, W.y, zq);
+            vec2 ep = excessPath(a, q, p, dist);
+            float lDiff = knifeEdge(ep.y, lam) + (plTerm(ep.x, B.y) - plDir);
+            trans += pow(10.0, -0.1 * lDiff);
+          }
+          if (R.w > 0.5) {
+            float zq = clamp(z, 0.0, size.z);
+            vec3 q = ax == 0 ? vec3(W.y, W.w, zq) : vec3(W.w, W.y, zq);
+            vec2 ep = excessPath(a, q, p, dist);
+            float lDiff = knifeEdge(ep.y, lam) + (plTerm(ep.x, B.y) - plDir);
+            trans += pow(10.0, -0.1 * lDiff);
+          }
+          here = clamp(-10.0 * log10f(max(trans, 1e-12)), 0.0, lSolid);
+        } else {
+          here = lSolid;
+        }
       }
       loss += here;
     }
@@ -690,11 +801,11 @@ void main(){
       }
       if (t1 > t0) loss += min(G(o0 + 4 * i + 3)[band], G(o0 + 4 * i + 2)[band] * (t1 - t0) * dist);
     }
-    best = max(best, A.w - loss);
+    best = max(best, A.w + gain - loss);
   }
   frag = vec4(best, 0.0, 0.0, 1.0);
 }
-""" % {"row": GEO_ROW, "none": NO_FIELD_DBM}
+""" % {"row": GEO_ROW, "none": NO_FIELD_DBM, "fspl": ws.FSPL_CONST}
 
 # One ray per glow pixel through the room box, front to back, jittered, stopped by the solids.
 GLOW_FS = """#version 330 core
@@ -1049,6 +1160,7 @@ class SceneRenderer:
             p.setUniformValue1i("nAp", n_ap)
             p.setUniformValue1i("nWall", n_wall)
             p.setUniformValue1i("nObs", n_obs)
+            p.setUniformValue1i("fullRf", 1 if getattr(site, "physics", "full") == "full" else 0)
             p.setUniformValue("size", QVector3D(float(site.width), float(site.depth), float(site.height)))
             p.setUniformValue("res", QVector3D(nx, ny, nz))
             self._field_tex.bind(1)
