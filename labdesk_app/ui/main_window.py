@@ -416,6 +416,16 @@ class MainWindow(QMainWindow):
         self.inspector_dock = d2
         self.addDockWidget(Qt.RightDockWidgetArea, d2)
 
+        # Assistant: Claude Code about the open lab (a tab next to the Inspector; Ctrl+K)
+        from .assistant_panel import AssistantPanel
+        self.assistant = AssistantPanel(self)
+        d4 = self._dock("Assistant", "assistant", self.assistant)
+        d4.setMinimumWidth(INSPECTOR_MIN)
+        self.assistant_dock = d4
+        self.addDockWidget(Qt.RightDockWidgetArea, d4)
+        self.tabifyDockWidget(d2, d4)
+        d2.raise_()
+
         self.logview = EventLog()
         self.logview.unread_changed.connect(self._unread_changed)
         d3 = self._dock("Event log", "log", self.logview)
@@ -583,6 +593,10 @@ class MainWindow(QMainWindow):
         self.sim_menu_btn = self._menu_button("Simulate", "network-disconnect", self.sim_menu,
                                               "Animate packets, traceroute, ping, Verify Internet")
         tb.addWidget(self.sim_menu_btn)
+        self.a_assistant = self._act("Assistant", self.show_assistant, "Ctrl+K",
+                                     "Ask Claude about the lab or for a change (each change waits for your Apply)",
+                                     icon="help-contents")
+        tb.addAction(self.a_assistant)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
@@ -2783,6 +2797,11 @@ class MainWindow(QMainWindow):
             if w.isVisible():
                 w.reposition()
 
+    def show_assistant(self):
+        self.assistant_dock.show()
+        self.assistant_dock.raise_()
+        self.assistant.input.setFocus()
+
     def closeEvent(self, ev):
         con = self._console_launcher
         live = con.live_count() if con is not None else 0
@@ -2800,6 +2819,8 @@ class MainWindow(QMainWindow):
                 pass
         self._save_layout()
         self._closing = True
+        if getattr(self, "assistant", None) is not None:
+            self.assistant.shutdown()
         self.timer.stop()
         self.ticker.stop()
         self.ram_timer.stop()
