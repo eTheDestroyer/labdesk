@@ -26,10 +26,67 @@ class SceneData:
     fhrp_tint: dict = field(default_factory=dict)        # link key -> hue
     chords: list = field(default_factory=list)           # (a, b, proto, state, via switch)
     arcs: list = field(default_factory=list)             # (a, b, count, state)
+    tunnels: list = field(default_factory=list)          # DmvpnTunnelEdge (DMVPN overlay, 'dmvpn' layer)
     fans: dict = field(default_factory=dict)             # link key -> signed offset (px)
     no_exit: dict = field(default_factory=dict)          # node key -> PathState value (no blue, chip only)
     vlans: dict = field(default_factory=dict)            # VLAN id -> name (all managed switches of the lab)
     vlan_hues: dict = field(default_factory=dict)        # VLAN id -> hue
+
+
+@dataclass
+class DmvpnTunnelEdge:
+    """One DMVPN tunnel between two lab routers, merged from both ends' 'show dmvpn'."""
+    a: str
+    b: str
+    kind: str                 # 'hub' (hub <-> spoke, static NHS mapping) | 'shortcut' (dynamic spoke <-> spoke)
+    state: str                # 'up' | 'converging' | 'none'  (rail_pen vocabulary)
+    raw: str                  # worst raw state seen: UP | NHRP | IKE | IPSEC | DOWN
+    hub: str | None = None    # node key of the hub end (kind 'hub')
+    iface: str = ""           # 'Tu0' (or 'Tu0/Tu1' when the ends differ)
+
+
+DMVPN_RANK = {"UP": 0, "IPSEC": 1, "IKE": 2, "NHRP": 3}
+
+
+def dmvpn_state(raw: str) -> str:
+    """Raw 'show dmvpn' peer state -> 'up' | 'converging' | 'none'."""
+    s = (raw or "").upper()
+    if s == "UP":
+        return "up"
+    if s in ("NHRP", "IKE", "IPSEC"):
+        return "converging"
+    return "none"
+
+
+def dmvpn_edges(tv, labels: dict) -> list[DmvpnTunnelEdge]:
+    """Every DMVPN peer a router reports whose tunnel address belongs to another lab router."""
+    reports: dict[frozenset, list] = defaultdict(list)
+    roles: dict[str, set] = defaultdict(set)
+    for nk, nt in tv.nodes.items():
+        for t in (getattr(nt, "dmvpn", None) or []):
+            if t.get("role"):
+                roles[nk].add(t["role"])
+            for peer in t.get("peers") or []:
+                other = _node_for_name(peer.get("name"), labels)
+                if not other or other == nk:
+                    continue
+                reports[frozenset((nk, other))].append((nk, t, peer))
+    edges = []
+    for pair, reps in reports.items():
+        a, b = sorted(pair)
+        is_hub = {k: any("hub" in r for r in roles.get(k, ())) and "spoke" not in roles.get(k, ()) for k in (a, b)}
+        hub = a if is_hub[a] and not is_hub[b] else (b if is_hub[b] and not is_hub[a] else None)
+        if hub is None:                       # no role line: the end the other one maps statically is the hub
+            for nk, _t, peer in reps:
+                if peer.get("static"):
+                    hub = b if nk == a else a
+                    break
+        kind = "hub" if hub is not None else "shortcut"
+        raw = max((str(peer.get("state") or "DOWN").upper() for _nk, _t, peer in reps),
+                  key=lambda s: DMVPN_RANK.get(s, 9))
+        ifs = sorted({t.get("short") or "" for _nk, t, _p in reps} - {""})
+        edges.append(DmvpnTunnelEdge(a, b, kind, dmvpn_state(raw), raw, hub, "/".join(ifs)))
+    return edges
 
 
 PATH_BREAK = {"BROKEN_AT", "STALE"}
@@ -163,6 +220,7 @@ def build_scene_data(data, verified_at: dict | None = None) -> SceneData:
         n_sessions = max(1, (len(states) + 1) // 2)            # both ends report the same session
         state = "Established" if all(T.adjacency_state(s) == "up" for s in states) else (states[0] or "Idle")
         sd.arcs.append((a, b, n_sessions, state))
+    sd.tunnels = dmvpn_edges(tv, labels)
     return sd
 
 

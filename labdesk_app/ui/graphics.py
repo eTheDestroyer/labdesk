@@ -533,7 +533,8 @@ def device_pixmap(dtype: DeviceType, size: int = 44, dpr: float = 2.0) -> QPixma
 class RenderCtx:
     """Per-scene data the items read when painting (set by the main window on every poll)."""
     layers: dict = field(default_factory=lambda: {"chips": True, "p2p": True, "default": True, "fhrp": True,
-                                                  "ospf": False, "bgp": False, "traffic": False, "l2": True,
+                                                  "ospf": False, "bgp": False, "dmvpn": True, "traffic": False,
+                                                  "l2": True,
                                                   "vlan": False, "subnets": True})
     tokens: T.Tokens = field(default_factory=T.tokens)
     labels: dict = field(default_factory=dict)              # node key -> label
@@ -2866,18 +2867,20 @@ class BundleItem(_HitMixin, QGraphicsItem):
 
 class AdjacencyOverlay(QGraphicsItem):
     """V4 optional layer: chords between router tiles through an unmanaged switch (multi-access
-    segments) and dashed purple arcs for BGP sessions between routers without a shared link."""
+    segments), dashed purple arcs for BGP sessions between routers without a shared link, and fuchsia
+    DMVPN tunnel pipes ('dmvpn' layer; bent to the other side of the line than BGP arcs)."""
 
     def __init__(self):
         super().__init__()
         self.setZValue(0.5)
         self.chords: list[tuple[str, str, str, str, str | None]] = []   # (a, b, proto, state, via switch)
         self.arcs: list[tuple[str, str, int, str]] = []                 # (a, b, count, state)
+        self.tunnels: list = []                                          # scene_model.DmvpnTunnelEdge
         self.setAcceptedMouseButtons(Qt.NoButton)
 
-    def set_data(self, chords, arcs):
+    def set_data(self, chords, arcs, tunnels=()):
         self.prepareGeometryChange()
-        self.chords, self.arcs = chords, arcs
+        self.chords, self.arcs, self.tunnels = chords, arcs, list(tunnels)
         self.update()
 
     def boundingRect(self):
@@ -2920,6 +2923,47 @@ class AdjacencyOverlay(QGraphicsItem):
             if count > 1:
                 T.draw_pill(p, path.pointAtPercent(0.5), f"BGP ×{count}", ctx.tokens,
                             border=QColor(T.PROTO_HUES["BGP"]), text_color=QColor(T.PROTO_HUES["BGP"]), pt=7)
+        if ctx.layers.get("dmvpn", True):
+            for e in self.tunnels:
+                if e.a in nodes and e.b in nodes:
+                    paint_dmvpn_tunnel(p, nodes[e.a].pos(), nodes[e.b].pos(), e, ctx.tokens)
+
+
+def dmvpn_tunnel_path(pa: QPointF, pb: QPointF, kind: str) -> QPainterPath:
+    """Hub <-> spoke: a gentle bend; dynamic spoke <-> spoke shortcut: a deeper one, so both stay apart.
+    Bent to the opposite side of the BGP arcs (which bow along +normal)."""
+    v = pb - pa
+    ln = math.hypot(v.x(), v.y()) or 1
+    n = QPointF(v.y() / ln, -v.x() / ln)
+    bend = max(26.0, ln * 0.16) if kind == "hub" else max(48.0, ln * 0.30)
+    path = QPainterPath(pa)
+    path.quadTo((pa + pb) / 2 + n * bend, pb)
+    return path
+
+
+def paint_dmvpn_tunnel(p: QPainter, pa: QPointF, pb: QPointF, e, tk) -> None:
+    """One DMVPN tunnel: a translucent 'pipe' band (hub <-> spoke only) around a core line whose dash
+    shows the state (solid = UP, dashed = NHRP/IKE/IPsec still negotiating, dotted = DOWN), plus a pill
+    naming the tunnel and, when it is not UP, its state."""
+    hue = QColor(T.PROTO_HUES["DMVPN"])
+    path = dmvpn_tunnel_path(pa, pb, e.kind)
+    p.setBrush(Qt.NoBrush)
+    if e.kind == "hub":
+        p.setPen(QPen(T.alpha(hue, T.DMVPN_PIPE_ALPHA), T.DMVPN_PIPE_W, Qt.SolidLine, Qt.RoundCap))
+        p.drawPath(path)
+    pen = T.rail_pen("DMVPN", e.state, tk)
+    pen.setWidthF(2.0 if e.kind == "hub" else 1.5)
+    p.setPen(pen)
+    p.drawPath(path)
+    tu = e.iface or "Tu"
+    if e.state == "up":
+        text = tu if e.kind == "hub" else ""
+    else:
+        text = f"{tu} {e.raw}" if e.kind == "hub" else f"spoke↔spoke {e.raw}"
+    if text:
+        up = e.state == "up"
+        T.draw_pill(p, path.pointAtPercent(0.5), text, tk, border=hue, text_color=hue, pt=7.5, bold=not up,
+                    icon="" if up else T.ADJ_ICON[e.state], icon_color=hue)
 
 
 DROP_AT = 0.3          # a dropped packet stops 30 % into the failed link (clear of its down pill)

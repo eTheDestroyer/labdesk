@@ -71,6 +71,7 @@ PROTO_HUES = {
     "BGP": "#8B5CF6",            # purple (BGP loopback arcs are purple too)
     "HSRP": "#C77D0A",           # ochre
     "VRRP": "#D9468F",           # rose
+    "DMVPN": "#A21CAF",          # deep fuchsia: overlay tunnels (never red/green/route-blue; drawn as a pipe)
     "DEFAULT": "#64748B",        # route-source chip: neutral outline
     # switching (managed switches)
     "L2": "#0B5F86",             # Cisco-blue family: the switch's own chips
@@ -79,6 +80,8 @@ PROTO_HUES = {
     "STP": "#B45309",            # spanning tree = amber/brown family (the BLK marker is amber too)
     "ROOT": "#A16207",
 }
+DMVPN_PIPE_ALPHA = 0.30         # the translucent band around a hub <-> spoke DMVPN tunnel
+DMVPN_PIPE_W = 9.0
 STP_BLOCK = "#D97706"            # STP-blocked end cap (hatched, labelled - never colour-only)
 EC_HUE = ("#0A4D6E", "#7CC8EC")  # EtherChannel bead / lasso (light, dark): the trunk bead's Cisco-blue family
 ROOT_GOLD = "#F5B800"            # root-bridge crown badge fill
@@ -98,7 +101,7 @@ EVENT_HUES = {"link": DOWN_RED, "ospf": PROTO_HUES["OSPF"], "bgp": PROTO_HUES["B
               "hsrp": PROTO_HUES["HSRP"], "vrrp": PROTO_HUES["VRRP"], "default": ROUTE_BLUE,
               "sim": "#6D28D9", "probe": NEUTRAL, "cable": DOWN_RED,
               "stp": PROTO_HUES["STP"], "vlan": PROTO_HUES["VLAN"], "trunk": PROTO_HUES["L2"],
-              "subnet": SUBNET_HUE, "ec": EC_HUE[0]}
+              "subnet": SUBNET_HUE, "ec": EC_HUE[0], "dmvpn": PROTO_HUES["DMVPN"]}
 # text colours per log severity; re-tinted for the active theme by set_current() (warn = WARN.text, S2)
 SEVERITY_HUES = {"ok": STATUS["up"][2], "info": None, "warn": STATUS["warn"][2], "error": STATUS["down"][2]}
 

@@ -197,6 +197,14 @@ def _proto_rows(nv, nt) -> list[Row]:
         rows.append(Row("BGP", f"AS {bgp.get('local_as')} · {len(up)}/{len(peers)} peers up",
                         tag="BGP", tone="ok" if peers and len(up) == len(peers) else "warn",
                         note=_names(peers)))
+    for t in getattr(nt, "dmvpn", None) or []:
+        peers = t.get("peers") or []
+        up = [p for p in peers if p.get("up")]
+        role = t.get("role") or "tunnel"
+        rows.append(Row("DMVPN", f"{role} {t.get('short')} · {len(up)}/{len(peers)} peers UP",
+                        tag="DMVPN", tone="ok" if peers and len(up) == len(peers) else "warn",
+                        note=_names([{"name": p.get("name") or p.get("tunnel_ip")} for p in peers])
+                        if peers else "no NHRP peer yet"))
     for g in getattr(nt, "fhrp", None) or []:
         proto = _ev(g.proto)
         rows.append(Row(proto, f"grp {g.group} {g.role}" + (f" · VIP {g.vip}" if g.vip else ""), tag=proto,

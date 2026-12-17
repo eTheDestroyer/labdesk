@@ -69,7 +69,7 @@ class IosDialect:
     vendor = "cisco"
     init_cmds = ["terminal length 0", "terminal width 0"]
     restore_cmds = ["terminal length 24", "terminal width 80"]
-    priv_prefixes = ("show running-config", "show run", "show startup-config", "show archive")
+    priv_prefixes = ("show running-config", "show run", "show startup-config", "show archive", "show dmvpn")
     # the full config is slow on a serial console (IOSv R1 ~4 KB: 14-17 s measured live, incl. 'Building
     # configuration...'): these get at least slow_cmd_timeout instead of the per-command default
     slow_prefixes = ("show running-config", "show startup-config")

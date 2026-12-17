@@ -1177,7 +1177,7 @@ class MainWindow(QMainWindow):
             ctx.vlan_hl = self.layers.vlan = [v for v in sd.vlans if v != 1][0]
         self.legend.set_vlans(sd.vlans, sd.vlan_hues)
         ctx.telemetry_on = data.telemetry is not None
-        self.scene.overlay.set_data(sd.chords, sd.arcs)
+        self.scene.overlay.set_data(sd.chords, sd.arcs, sd.tunnels)
         self.scene.invalidate_layout()
         self._apply_telemetry(data)
         has_cloud = any(n.dtype.key == "ext_cloud" for n in data.nodes)

@@ -110,6 +110,7 @@ IOS_PARSERS = {
     "show standby brief": P_IOS.parse_standby_brief,
     "show vrrp brief": P_IOS.parse_vrrp_brief,
     "show ip bgp summary": P_IOS.parse_bgp_summary,
+    P_IOS.DMVPN_CMD: P_IOS.parse_show_dmvpn,
     "show ip route 0.0.0.0": P_IOS.parse_ip_route_default,
     "show ip cef 0.0.0.0/0": P_IOS.parse_ip_cef_default,
     "show interfaces description": P_IOS.parse_interfaces_description,
@@ -254,6 +255,8 @@ class NodeTelemetry:
     ifaces: list[IfFact] = field(default_factory=list)
     ospf_nbrs: list[dict] = field(default_factory=list)   # {neighbor_id, name, state, iface, address}
     bgp: dict | None = None                                # {local_as, rid, peers:[{ip, name, remote_as, state, ...}]}
+    # [{iface, short, role, peers:[{tunnel_ip, name, nbma, state, up, uptime, static, dynamic}]}] - 'show dmvpn'
+    dmvpn: list | None = None
     fhrp: list[FhrpGroup] = field(default_factory=list)
     config_text: str | None = None                         # REDACTED running-config
     config_age_s: float | None = None
@@ -1057,7 +1060,7 @@ class TelemetryEngine:
         for lg in logs:
             proto = {"OSPF": "ospf", "BGP": "bgp", "HSRP": "hsrp", "VRRP": "vrrp", "LINK": "link",
                      "LINEPROTO": "link", "SPANTREE": "stp", "SW_VLAN": "vlan", "DTP": "trunk",
-                     "PM": "link", "EC": "ec"}.get(lg.facility, "probe")
+                     "PM": "link", "EC": "ec", "DMVPN": "dmvpn", "NHRP": "dmvpn"}.get(lg.facility, "probe")
             sev = "warn" if lg.severity <= 4 or "down" in lg.text.lower() else "info"
             self._event("SYSLOG", proto, sev, f"{label}: %{lg.facility}-{lg.severity}-{lg.mnemonic}: "
                         f"{redact_values(redact(lg.text), self._secret_values())}", [nk], device_ts=lg.ts)
@@ -1102,6 +1105,14 @@ class TelemetryEngine:
             who = names.get(ip, ip)
             sev = "ok" if a == "Established" else "warn"
             self._event("BGP", "bgp", sev, f"{label} → {who}: {b or 'none'} → {a or 'removed'}", [nk])
+        for key in set(before.get("dmvpn", {})) | set(after.get("dmvpn", {})):
+            b, a = before.get("dmvpn", {}).get(key), after.get("dmvpn", {}).get(key)
+            if b == a or recent("dmvpn"):
+                continue
+            who = names.get(key[1], key[1])
+            sev = "ok" if a == "UP" else "warn"
+            self._event("DMVPN", "dmvpn", sev,
+                        f"{label} → {who} ({short_iface(key[0])}): {b or 'none'} → {a or 'removed'}", [nk])
         for key in set(before["fhrp"]) | set(after["fhrp"]):
             b, a = before["fhrp"].get(key), after["fhrp"].get(key)
             if b == a:
@@ -1835,7 +1846,7 @@ class TelemetryEngine:
         nt.ifaces = sorted(nf.ifaces.value.values(), key=lambda f: _ifsort(f.name)) if nf.ifaces else []
         nt.addrs = effective_addrs(nf)
         ages = {}
-        for fld in ("ifaces", "ospf_nbrs", "bgp", "fhrp", "default_route", "connected", "config", "rid"):
+        for fld in ("ifaces", "ospf_nbrs", "bgp", "dmvpn", "fhrp", "default_route", "connected", "config", "rid"):
             fct = getattr(nf, fld)
             ages[fld] = fct.age(now) if fct is not None else None
         nt.ages = ages
@@ -1852,6 +1863,12 @@ class TelemetryEngine:
                                  "ebgp": (p.remote_as != b.local_as) if b.local_as is not None else None,
                                  "state": p.state, "established": p.established, "pfx_rcvd": p.pfx_rcvd,
                                  "uptime": p.uptime} for p in b.peers]}
+        if nf.dmvpn and nf.dmvpn.value:
+            nt.dmvpn = [{"iface": t.iface, "short": short_iface(t.iface), "role": t.role,
+                         "peers": [{"tunnel_ip": p.tunnel_ip, "name": label.get(names.get(p.tunnel_ip, ""), None),
+                                    "nbma": p.nbma, "state": p.state, "up": p.up, "uptime": p.uptime,
+                                    "static": p.static, "dynamic": p.dynamic} for p in t.peers]}
+                        for t in nf.dmvpn.value]
         nt.fhrp = list(nf.fhrp.value) if nf.fhrp else []
         if nf.accounts is not None:
             nt.accounts, nt.accounts_age_s = nf.accounts.value, nf.accounts.age(now)
@@ -2040,6 +2057,9 @@ class TelemetryEngine:
             if down:
                 tip += "; not established: " + ", ".join(f"{p['name'] or p['ip']} ({p['state']})" for p in down)
             chips.append(_age_chip(Chip("BGP", f"BGP {nt.bgp['local_as']}", h, g, tip), nf.bgp.age(now), FAST_S))
+        # ---- DMVPN
+        if nf.dmvpn and nt.dmvpn:
+            chips.append(_age_chip(dmvpn_chip(nt.dmvpn), nf.dmvpn.age(now), FAST_S))
         # ---- default route (V6)
         p = nt.default_path
         dr = nt.default_route
@@ -2193,6 +2213,9 @@ def command_sets(n: TopoNode | None, nf: NodeFacts | None = None) -> tuple[list[
         slow += EC_SLOW_ANY
     elif has_po:                                     # an IOS router with a Port-channel: discover it (SLOW)
         slow += EC_FAST
+    has_tunnel = nf is not None and nf.ifaces is not None and any(k.startswith("tunnel") for k in nf.ifaces.value)
+    if has_tunnel and not switch:                    # DMVPN: only routers that have a Tunnel interface are asked
+        fast.append(P_IOS.DMVPN_CMD)
     return fast, slow
 
 
@@ -2236,6 +2259,33 @@ def _tiers_of(cmds: list[str]) -> list[str]:
     return t
 
 
+def dmvpn_chip(tunnels: list[dict]) -> Chip:
+    """Router chip for DMVPN: 'DMVPN hub' / 'DMVPN spoke' + ✓ all peers UP, … some, ! none (or no peer yet)."""
+    peers = [p for t in tunnels for p in t["peers"]]
+    up = [p for p in peers if p["up"]]
+    roles = sorted({t["role"] for t in tunnels if t.get("role")})
+    role = "/".join(roles) if roles else ""
+    if peers and len(up) == len(peers):
+        h, g = Health.OK, "✓"
+    elif up:
+        h, g = Health.PARTIAL, "…"
+    elif any(p["state"] in ("NHRP", "IKE", "IPSEC") for p in peers):
+        h, g = Health.DOWN, "…"
+    else:
+        h, g = Health.DOWN, "!"
+    ifs = ", ".join(t["short"] for t in tunnels)
+    tip = (f"DMVPN {role or 'tunnel'} on {ifs}: {len(up)}/{len(peers)} peer{'s' if len(peers) != 1 else ''} UP")
+    if up:
+        tip += " (" + "; ".join(f"{p['name'] or p['tunnel_ip']}" + (" static" if p["static"] else " dynamic")
+                                for p in up) + ")"
+    down = [p for p in peers if not p["up"]]
+    if down:
+        tip += "; not up: " + ", ".join(f"{p['name'] or p['tunnel_ip']} ({p['state']})" for p in down)
+    if not peers:
+        tip += ("; no spoke has registered yet" if "hub" in roles else "; no NHRP peer yet - is the hub reachable?")
+    return Chip("DMVPN", f"DMVPN {role}".strip(), h, g, tip)
+
+
 def _age_chip(c: Chip, age: float | None, interval: float) -> Chip:
     c.age_s = age
     if age is None:
@@ -2253,11 +2303,13 @@ def _ifsort(name: str):
 
 
 def _proto_snapshot(nf: NodeFacts) -> dict:
-    snap = {"ospf": {}, "bgp": {}, "fhrp": {}, "empty": nf.ifaces is None}
+    snap = {"ospf": {}, "bgp": {}, "dmvpn": {}, "fhrp": {}, "empty": nf.ifaces is None}
     if nf.ospf_nbrs:
         snap["ospf"] = {(x.neighbor_id, iface_key(x.iface)): x.adj_state for x in nf.ospf_nbrs.value}
     if nf.bgp:
         snap["bgp"] = {p.ip: p.state for p in nf.bgp.value.peers}
+    if nf.dmvpn:
+        snap["dmvpn"] = {(iface_key(t.iface), p.tunnel_ip): p.state for t in nf.dmvpn.value for p in t.peers}
     if nf.fhrp:
         snap["fhrp"] = {(g.proto.value, iface_key(g.iface), g.group): g.state for g in nf.fhrp.value}
     return snap

@@ -17,8 +17,11 @@ __all__ = [
     "parse_standby_brief", "parse_standby_detail", "parse_vrrp_brief", "parse_vrrp_detail",
     "parse_bgp_summary", "parse_ip_bgp", "parse_ip_route", "parse_ip_route_default",
     "parse_ip_cef_default", "parse_running_config", "parse_ping", "parse_traceroute",
-    "parse_show_clock", "parse_ip_interface_addrs", "IP_ADDR_CMD",
+    "parse_show_clock", "parse_ip_interface_addrs", "IP_ADDR_CMD", "parse_show_dmvpn", "DMVPN_CMD",
 ]
+
+# 'show dmvpn' is a privileged-EXEC command on IOS / IOS-XE (the burst enables for it, then disables again)
+DMVPN_CMD = "show dmvpn"
 
 
 def _guard(text):
@@ -485,6 +488,52 @@ def parse_ip_bgp(text) -> ParseResult:
         path = [t for t in (ptoks[:-1] if origin else ptoks) if re.fullmatch(r"[\d.]+", t)]
         out.append({"network": net, "next_hop": m["nh"], "valid": "*" in status, "best": ">" in status,
                     "internal": "i" in status, "origin": origin, "path": path})
+    return ParseResult(True, out)
+
+
+# ------------------------------------------------------------------ DMVPN
+_DMVPN_IF_RE = re.compile(r"^Interface:\s*(?P<iface>[A-Za-z][\w\-./:]*\d)\s*,")
+_DMVPN_TYPE_RE = re.compile(r"^Type:\s*(?P<type>[\w/]+)\s*,\s*NHRP Peers:\s*(?P<n>\d+)")
+_DMVPN_ROW_RE = re.compile(r"^\s*(?P<ent>\d+)\s+(?P<nbma>" + IP + r"|UNKNOWN)\s+(?P<tun>" + IP + r")\s+"
+                           r"(?P<state>[A-Za-z]+)\s+(?P<updn>\S+)\s+(?P<attrb>\S+)\s*$")
+# a second NHRP entry behind the same NBMA peer: no '# Ent' / NBMA columns
+_DMVPN_CONT_RE = re.compile(r"^\s+(?P<tun>" + IP + r")\s+(?P<state>[A-Za-z]+)\s+(?P<updn>\S+)\s+(?P<attrb>\S+)\s*$")
+
+
+def parse_show_dmvpn(text) -> ParseResult:
+    """show dmvpn ->
+    [{iface, short, type ('hub' | 'spoke' | 'hub/spoke' | ...), peers: [{nbma, tunnel_ip, state ('UP' | 'DOWN' |
+      'NHRP' | 'IKE' | 'IPSEC'), up, uptime, attrb, static, dynamic}]}]
+    No DMVPN configured (empty output / legend only) -> ok=True, []."""
+    if (g := _guard(text)) is not None:
+        return g
+    out: list[dict] = []
+    cur = None
+    last_nbma = None
+    for line in lines(text):
+        s = line.strip()
+        if (m := _DMVPN_IF_RE.match(s)):
+            cur = {"iface": expand_iface(m["iface"]), "short": short_iface(m["iface"]), "type": None, "peers": []}
+            out.append(cur)
+            last_nbma = None
+            continue
+        if cur is None:
+            continue
+        if (m := _DMVPN_TYPE_RE.match(s)):
+            cur["type"] = m["type"].lower()
+            continue
+        m = _DMVPN_ROW_RE.match(line)
+        if m:
+            last_nbma = None if m["nbma"] == "UNKNOWN" else m["nbma"]
+        else:
+            m = _DMVPN_CONT_RE.match(line)
+            if not m:
+                continue
+        attrb = m["attrb"]
+        state = m["state"].upper()
+        cur["peers"].append({"nbma": last_nbma, "tunnel_ip": m["tun"], "state": state, "up": state == "UP",
+                             "uptime": m["updn"], "attrb": attrb,
+                             "static": "S" in attrb, "dynamic": "D" in attrb})
     return ParseResult(True, out)
 
 

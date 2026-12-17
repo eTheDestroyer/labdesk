@@ -311,6 +311,42 @@ class CMLClient:
         res = self.get(f"/labs/{self._q(lab_id)}/layer3_addresses")
         return res if isinstance(res, dict) else {}
 
+    # ---------------------------------------------------------------- packet capture (per link, server side)
+    def capture_start(self, lab_id: str, link_id: str, bpfilter: str = "", maxtime: int = 60,
+                      maxpackets: int = 2000) -> dict:
+        body = {"maxpackets": int(maxpackets), "maxtime": int(maxtime), "bpfilter": bpfilter[:128],
+                "encap": "ethernet"}
+        return self.put(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/capture/start", body, timeout=20)
+
+    def capture_stop(self, lab_id: str, link_id: str):
+        return self.put(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/capture/stop", timeout=20)
+
+    def capture_status(self, lab_id: str, link_id: str) -> dict:
+        return self.get(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/capture/status", timeout=15) or {}
+
+    def capture_packets(self, capture_key: str) -> list[dict]:
+        """Decoded packet list of the link's current (or last) capture: [{no, time, source, destination,
+        protocol, length, info}] - still readable after the capture ended."""
+        return self.get(f"/pcap/{self._q(capture_key)}/packets", timeout=20) or []
+
+    def capture_pcap(self, capture_key: str) -> bytes:
+        """The raw .pcap file of the link's current (or last) capture."""
+        with self._auth_lock:
+            if not self._token:
+                self.authenticate()
+        for attempt in (0, 1):
+            status, payload = self._send("GET", self.base + f"/pcap/{self._q(capture_key)}", None,
+                                         {"Accept": "application/cap", "Authorization": "Bearer " + (self._token or "")},
+                                         60)
+            if status == 401 and attempt == 0:
+                with self._auth_lock:
+                    self.authenticate()
+                continue
+            if status >= 400:
+                raise CMLError(f"GET /pcap/{capture_key} -> HTTP {status}", status)
+            return payload or b""
+        return b""
+
     def link_condition(self, lab_id: str, link_id: str) -> dict:
         res = self.get(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/condition")
         return res if isinstance(res, dict) else {}

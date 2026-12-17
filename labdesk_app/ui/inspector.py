@@ -1,7 +1,7 @@
 """Inspector dock (L4): a header card (glyph, name, kind line, StatusPill, 'updated 3 s ago'), visible primary
 actions (Console · Start/Stop · Config… · ⋯) and per-kind tabs:
 
-    router  Overview | Interfaces | Routing | Protocols | Config
+    router  Overview | Interfaces | Routing | Protocols | Config | Capture
     switch  Overview | VLANs | Ports | STP | MAC | EtherChannel | Config
     host    Overview | Config
     cloud   Overview
@@ -64,8 +64,8 @@ NODE_TONE = {"BOOTED": ("up", "booted"), "running": ("up", "booted"), "STARTED":
 
 # tab indices (stable: pages are hidden, never removed)
 (TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC,
- TAB_CONFIG) = range(10)
-KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG},
+ TAB_CONFIG, TAB_CAPTURE) = range(11)
+KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG, TAB_CAPTURE},
              "switch": {TAB_OVERVIEW, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC, TAB_CONFIG},
              "host": {TAB_OVERVIEW, TAB_CONFIG},
              "cloud": {TAB_OVERVIEW}}
@@ -396,6 +396,7 @@ class Inspector(QWidget):
         self._build_protocols()
         self._build_switch_tabs()
         self._build_config()
+        self._build_capture()
         self._router_tabs = [self.tabs.widget(i) for i in (1, 2, 3)]
         self.tabs.currentChanged.connect(self._tab_changed)
         self.stack.addWidget(self.node_page)
@@ -791,6 +792,12 @@ class Inspector(QWidget):
         self.proto_v.addStretch(1)
         self.tabs.addTab(_scroll(w), "Protocols")
 
+    def _build_capture(self):
+        """Per-protocol packet capture on the router's CML links (ui/capture_tab.py)."""
+        from .capture_tab import CaptureTab
+        self.capture_tab = CaptureTab(self.win, (_table, _muted, _rich))
+        self.tabs.addTab(self.capture_tab, "Capture")
+
     def _build_switch_tabs(self):
         """Managed switch: VLANs | Ports | STP | MAC (hidden for other kinds)."""
         # VLANs
@@ -1125,6 +1132,7 @@ class Inspector(QWidget):
         self._fill_overview(nv, data)
         self._fill_facts(nv, data)
         if kind == "router":
+            self.capture_tab.show_node(nv, data)
             self.if_empty.setVisible(not has_facts)
             self.if_table.setVisible(has_facts)
             if has_facts:

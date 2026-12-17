@@ -130,7 +130,9 @@ def test_inspector_tabs_depend_only_on_node_kind():
     assert node_kind(BY_KEY["iosvl2"]) == "switch"
     assert node_kind(BY_KEY["alpine"]) == "host"
     assert node_kind(BY_KEY["ext_cloud"]) == "cloud" and node_kind(BY_KEY["unmanaged_switch"]) == "cloud"
-    assert len(KIND_TABS["switch"]) == 7 and len(KIND_TABS["router"]) == 5     # + EtherChannel tab
+    assert len(KIND_TABS["switch"]) == 7 and len(KIND_TABS["router"]) == 6     # + EtherChannel / + Capture tab
+    from labdesk_app.ui.inspector import TAB_CAPTURE
+    assert TAB_CAPTURE in KIND_TABS["router"] and all(TAB_CAPTURE not in KIND_TABS[k] for k in ("switch", "host", "cloud"))
     assert TAB_EC in KIND_TABS["switch"] and TAB_EC not in KIND_TABS["router"]
     assert KIND_TABS["host"] == {TAB_OVERVIEW, TAB_CONFIG} and KIND_TABS["cloud"] == {TAB_OVERVIEW}
 

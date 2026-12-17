@@ -147,6 +147,23 @@ def _rail(proto, state):
     return fn
 
 
+def _tunnel(kind, state):
+    """DMVPN tunnel sample: the pipe band (hub <-> spoke) around a core whose dash shows the state."""
+    def fn(p, r, tk):
+        hue = QColor(T.PROTO_HUES["DMVPN"])
+        y = r.center().y()
+        a, b = QPointF(r.left() + 2, y), QPointF(r.right() - 12, y)
+        if kind == "hub":
+            p.setPen(QPen(T.alpha(hue, T.DMVPN_PIPE_ALPHA), T.DMVPN_PIPE_W, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(a, b)
+        pen = T.rail_pen("DMVPN", state, tk)
+        pen.setWidthF(2.0 if kind == "hub" else 1.5)
+        p.setPen(pen)
+        p.drawLine(a, b)
+        T.draw_icon(p, T.ADJ_ICON[state], QRectF(r.right() - 11, y - 4.5, 9, 9), T.PROTO_HUES["DMVPN"], 1.5)
+    return fn
+
+
 def _fhrp(proto, role, primary):
     def fn(p, r, tk):
         hue = QColor(T.PROTO_HUES[proto])
@@ -365,10 +382,21 @@ SECTIONS = {
         ("chip:BGPSW", "BGP session crossing a switch", _chip("iBGP R1↔R2", "BGP"), "chips",
          "on a switch: the switch runs no BGP - the session between those routers (iBGP: same AS, "
          "eBGP: different AS) crosses its LAN; 'iBGP ×2' = several, hover for the list"),
+        ("chip:DMVPN", "DMVPN hub / spoke, all peers UP", _chip("DMVPN hub", "DMVPN"), "chips",
+         "on a router: its role from 'show dmvpn' (hub or spoke) and ✓ all NHRP peers UP · … some / still "
+         "negotiating · ! none; hover the chip for the peer list"),
         ("fhrp", "HSRP/VRRP active · master", _fhrp("HSRP", "Active", True), "fhrp", ""),
         ("fhrp", "HSRP/VRRP standby · backup", _fhrp("VRRP", "Backup", False), "fhrp", ""),
         ("rail:OSPF", "OSPF adjacency rail (✓ full)", _rail("OSPF", "up"), "ospf", ""),
         ("rail:BGP", "BGP session rail (… converging)", _rail("BGP", "converging"), "bgp", ""),
+        ("dmvpn:hub", "DMVPN tunnel hub ↔ spoke (UP)", _tunnel("hub", "up"), "dmvpn",
+         "a tunnel from 'show dmvpn': the shaded pipe joins a spoke to its hub (static NHS mapping); the pill "
+         "names the tunnel interface"),
+        ("dmvpn:shortcut", "DMVPN spoke ↔ spoke shortcut", _tunnel("shortcut", "up"), "dmvpn",
+         "a dynamic tunnel two spokes built to each other through NHRP (DMVPN phase 2 / 3)"),
+        ("dmvpn:converging", "DMVPN tunnel not up yet (NHRP/IKE/IPsec)", _tunnel("hub", "converging"), "dmvpn",
+         "dashed: NHRP registration or IKE/IPsec is still negotiating; dotted: DOWN. The pill on the tunnel "
+         "says which"),
         ("traffic", "traffic (bit rate)", _pill("1.2 kb/s", "", T.NEUTRAL), "traffic", ""),
         ("subnet:match", "subnet on the cable", _subnet("/30", "match"), "subnets",
          "from the live interface addresses of both ends; the host part (.1 / .2) sits next to each "
@@ -433,7 +461,8 @@ SECTIONS = {
     ],
 }
 LAYER_TITLES = {"default": "default route", "p2p": "P2P beads", "chips": "protocol chips", "fhrp": "HSRP/VRRP",
-                "ospf": "OSPF rails", "bgp": "BGP rails", "traffic": "traffic", "l2": "switching",
+                "ospf": "OSPF rails", "bgp": "BGP rails", "dmvpn": "DMVPN tunnels", "traffic": "traffic",
+                "l2": "switching",
                 "vlan": "VLAN colouring", "subnets": "subnets"}
 
 
@@ -492,6 +521,8 @@ def scene_presence(scene) -> set[str]:
                 keys.add("link:LINK_DOWN")
     if ctx is not None and ctx.path_marks:
         keys.add("mark")
+    for e in getattr(getattr(scene, "overlay", None), "tunnels", None) or ():
+        keys.add("dmvpn:" + ("converging" if e.state != "up" else e.kind))
     for b in getattr(scene, "bundles", {}).values():
         bd = getattr(b, "bd", None)
         if bd is None:

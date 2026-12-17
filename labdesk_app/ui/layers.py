@@ -18,6 +18,9 @@ LAYERS = [
     ("fhrp", "HSRP / VRRP", True, "FHRP role badges on routers and segment chips on switches"),
     ("ospf", "OSPF adjacency rails", False, "Teal rails along links / chords through switches for OSPF neighbours"),
     ("bgp", "BGP session rails", False, "Purple rails / arcs for BGP sessions"),
+    ("dmvpn", "DMVPN tunnels", True,
+     "Fuchsia tunnel arcs from 'show dmvpn': solid = hub ↔ spoke, dotted = dynamic spoke ↔ spoke shortcut; "
+     "a pill on the arc names the state when it is not UP (NHRP / IKE / IPSEC / DOWN)"),
     ("traffic", "Traffic", False, "Live bit rate on every link (polls CML simulation_stats every 3 s)"),
     ("l2", "Switching (VLAN / trunk / STP)", True,
      "Managed switches: V10 access chips, TRUNK beads, spanning-tree blocked ends, ROOT crown and switch chips"),

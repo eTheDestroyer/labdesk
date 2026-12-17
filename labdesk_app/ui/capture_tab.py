@@ -1,0 +1,353 @@
+"""Inspector ▸ Capture (routers): per-protocol packet capture on every CML link of the selected router.
+
+Pick ARP / BGP / EIGRP / NHRP / DMVPN, press Start: LabDesk asks CML to capture on each of the router's
+links with that protocol's filter, polls the decoded packet list every 1.5 s and shows only what concerns the
+protocol on this router (labdesk_app/capture.py).  'Open in Wireshark' merges the links' .pcap files.
+Every CML call runs on the window's TaskRunner; nothing here touches the router's console.
+"""
+from __future__ import annotations
+
+import html
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFileDialog, QHBoxLayout, QLabel, QPushButton,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .. import capture as C
+from ..settings import app_settings
+from . import icons
+from . import theme as T
+
+POLL_MS = 1500
+# NHRP is DMVPN's control plane: same hue; ARP / EIGRP have no protocol hue of their own
+CAP_HUES = {"NHRP": "DMVPN", "DMVPN": "DMVPN", "BGP": "BGP"}
+
+
+def proto_hue(p) -> str:
+    k = CAP_HUES.get(p.title)
+    return T.PROTO_HUES[k] if k else T.NEUTRAL
+
+
+USE_WORDS = {"yes": ("in use", "up"), "no": ("not configured", "neutral"), "unknown": ("not known yet", "neutral")}
+
+
+class CaptureTab(QWidget):
+    """``helpers`` = (table factory, muted label factory, rich label factory) from the inspector."""
+
+    def __init__(self, win, helpers):
+        super().__init__()
+        self.win = win
+        make_table, muted, rich = helpers
+        self.settings = app_settings()
+        self.nv = None
+        self.data = None
+        self.sessions: dict[str, C.CaptureSession] = {}     # node key -> last capture of that router
+        self._fetching = False
+        self._final_fetch: set[str] = set()                   # node keys still owed one fetch after the end
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 10, 0, 4)
+        v.setSpacing(8)
+
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons: dict[str, QPushButton] = {}
+        for p in C.PROTOCOLS:
+            b = QPushButton(p.title)
+            b.setCheckable(True)
+            b.setObjectName("capproto")
+            b.setFont(T.type("small", weight=600))
+            self.group.addButton(b)
+            self.buttons[p.key] = b
+            row.addWidget(b)
+            b.toggled.connect(lambda on, k=p.key: on and self._proto_changed(k))
+        row.addStretch(1)
+        v.addLayout(row)
+        self.use_line = rich()
+        self.what = muted()
+        self.bpf = QLabel()
+        self.bpf.setFont(T.mono(0.85))
+        self.bpf.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.bpf.setObjectName("muted")
+        v.addWidget(self.use_line)
+        v.addWidget(self.what)
+        v.addWidget(self.bpf)
+
+        ctl = QHBoxLayout()
+        self.dur = QComboBox()
+        for secs, text in C.DURATIONS:
+            self.dur.addItem(text, secs)
+        self.dur.setCurrentIndex(max(0, self.dur.findData(int(self.settings.value("capture/seconds", 60)))))
+        self.dur.currentIndexChanged.connect(lambda *_: self.settings.setValue("capture/seconds",
+                                                                              self.dur.currentData()))
+        self.dur.setToolTip("How long CML captures (it stops by itself; Stop ends it early)")
+        self.start_btn = QPushButton(icons.icon("media-playback-start"), "Start capture")
+        self.start_btn.clicked.connect(self._start_stop)
+        ctl.addWidget(self.dur)
+        ctl.addWidget(self.start_btn)
+        ctl.addStretch(1)
+        v.addLayout(ctl)
+        self.status = muted()
+        v.addWidget(self.status)
+
+        self.empty = muted()
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setMinimumHeight(64)
+        v.addWidget(self.empty)
+        self.table = make_table(["Time", "Proto", "Info", "Source", "Destination", "Link"])
+        self.table.setVisible(False)
+        v.addWidget(self.table, 1)
+
+        bottom = QHBoxLayout()
+        self.ws_btn = QPushButton(icons.icon("document-open"), "Open in Wireshark")
+        self.ws_btn.setToolTip("Download the capture of every link, merge them and open Wireshark on it "
+                               "(display filter set to this protocol)")
+        self.ws_btn.clicked.connect(lambda: self._export(open_it=True))
+        self.save_btn = QPushButton(icons.icon("document-save-as"), "Save .pcap…")
+        self.save_btn.clicked.connect(lambda: self._export(open_it=False))
+        bottom.addWidget(self.ws_btn)
+        bottom.addWidget(self.save_btn)
+        bottom.addStretch(1)
+        v.addLayout(bottom)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(POLL_MS)
+        self.timer.timeout.connect(self._poll)
+        self._style_buttons()
+        want = str(self.settings.value("capture/proto", "bgp"))
+        self.buttons.get(want, self.buttons["bgp"]).setChecked(True)
+
+    def _style_buttons(self) -> None:
+        tk = T.tokens()
+        self.setStyleSheet(
+            "QPushButton#capproto { padding: 3px 9px; }"
+            f"QPushButton#capproto:checked {{ background: {tk.accent_subtle.name()}; color: {tk.accent_text.name()};"
+            f" border: 1px solid {tk.accent_ring.name()}; }}")
+
+    # ------------------------------------------------------------------ state
+    @property
+    def proto(self) -> C.CaptureProto:
+        for k, b in self.buttons.items():
+            if b.isChecked():
+                return C.BY_KEY[k]
+        return C.BY_KEY["bgp"]
+
+    def _client(self):
+        return getattr(getattr(self.win, "ctl", None), "client", None)
+
+    def _session(self) -> C.CaptureSession | None:
+        return self.sessions.get(self.nv.key) if self.nv is not None else None
+
+    def show_node(self, nv, data) -> None:
+        """Called on every inspector refresh of a router: cheap (labels only)."""
+        changed = self.nv is None or nv.key != self.nv.key
+        self.nv, self.data = nv, data
+        self._describe()
+        if changed:
+            s = self._session()
+            if s is not None:
+                self._fill(s)
+                if s.running():
+                    self.timer.start()
+            else:
+                self._fill(None)
+        self._buttons()
+
+    def _proto_changed(self, key: str) -> None:
+        self.settings.setValue("capture/proto", key)
+        self._describe()
+        self._buttons()
+
+    def _describe(self) -> None:
+        p = self.proto
+        nt = getattr(self.nv, "tele", None) if self.nv is not None else None
+        for k, b in self.buttons.items():
+            st, why = C.in_use(C.BY_KEY[k], nt)
+            b.setToolTip(f"{C.BY_KEY[k].title}: {USE_WORDS[st][0]} - {why}")
+            b.setProperty("inuse", st)
+        st, why = C.in_use(p, nt)
+        word, tone = USE_WORDS[st]
+        col = T.status_fill(tone, T.tokens()).name() if tone == "up" else T.tokens().N(11).name()
+        name = html.escape(self.nv.label) if self.nv is not None else "this router"
+        self.use_line.setText(f"<b style='color:{proto_hue(p)}'>{p.title}</b> on {name}: "
+                              f"<span style='color:{col}'>{word}</span> <span style='color:{T.tokens().N(11).name()}'>"
+                              f"({html.escape(why)})</span>")
+        self.what.setText(p.what)
+        self.bpf.setText(f"filter: {p.bpf}")
+        s = self._session()
+        if s is None or not s.running():
+            links = C.router_links(self.data, self.nv.key) if self.nv is not None and self.data is not None else []
+            if s is None:
+                self.empty.setText(
+                    (f"Press Start: CML captures {p.title} on "
+                     + ", ".join(c.label for c in links) + ".") if links else
+                    "This router has no CML link to capture on.")
+
+    def _buttons(self) -> None:
+        s = self._session()
+        running = s is not None and s.running()
+        self.start_btn.setText("Stop capture" if running else "Start capture")
+        self.start_btn.setIcon(icons.icon("media-playback-stop" if running else "media-playback-start"))
+        booted = self.nv is not None and str(self.nv.state) in ("BOOTED", "running")
+        links = C.router_links(self.data, self.nv.key) if self.nv is not None and self.data is not None else []
+        self.start_btn.setEnabled(running or (booted and bool(links) and self._client() is not None))
+        self.start_btn.setToolTip("" if booted else "Start the router first: CML captures on running links only")
+        self.dur.setEnabled(not running)
+        for b in self.buttons.values():
+            b.setEnabled(not running or b.isChecked())
+            b.setAttribute(Qt.WA_TransparentForMouseEvents, running)
+        has_data = s is not None and bool(s.started)
+        self.ws_btn.setEnabled(has_data)
+        self.save_btn.setEnabled(has_data)
+
+    # ------------------------------------------------------------------ actions
+    def _start_stop(self) -> None:
+        s = self._session()
+        client = self._client()
+        if client is None or self.nv is None or self.data is None:
+            return
+        if s is not None and s.running():
+            key = self.nv.key
+            self._final_fetch.add(key)
+            self.status.setText("Stopping…")
+            self.win.runner.submit(s.stop, client, on_done=lambda *_: self._after_stop(key),
+                                   on_error=lambda e: self._after_stop(key))
+            return
+        links = C.router_links(self.data, self.nv.key)
+        sess = C.CaptureSession(self.data.lab_id, self.nv.key, self.proto, links, int(self.dur.currentData()),
+                                own=C.router_addresses(self.nv.tele))
+        self.sessions[self.nv.key] = sess
+        self.status.setText(f"Starting {sess.proto.title} capture on {len(links)} link{'s' if len(links) != 1 else ''}…")
+        self._fill(sess)
+        key = self.nv.key
+        self.win.runner.submit(sess.start, client, on_done=lambda *_: self._started(key),
+                               on_error=lambda e: self._failed(key, e))
+        self._buttons()
+
+    def _started(self, key: str) -> None:
+        s = self.sessions.get(key)
+        if s is None:
+            return
+        self._final_fetch.add(key)
+        self.timer.start()
+        if self.nv is not None and self.nv.key == key:
+            self._fill(s)
+            self._buttons()
+
+    def _failed(self, key: str, e) -> None:
+        if self.nv is not None and self.nv.key == key:
+            self.status.setText(f"Capture failed: {e}")
+            self._buttons()
+
+    def _after_stop(self, key: str) -> None:
+        self._poll(force=True)
+        if self.nv is not None and self.nv.key == key:
+            self._buttons()
+
+    def _poll(self, force: bool = False) -> None:
+        if self._fetching:
+            return
+        now = time.time()
+        due = [k for k, s in self.sessions.items() if s.started and (s.running(now) or k in self._final_fetch)]
+        if not due:
+            self.timer.stop()
+            return
+        client = self._client()
+        if client is None:
+            return
+        for k in due:
+            if not self.sessions[k].running(now):
+                self._final_fetch.discard(k)              # the last read after the end (or Stop)
+        batch = [self.sessions[k] for k in due]
+        self._fetching = True
+        self.win.runner.submit(lambda: [s.fetch(client) for s in batch], on_done=lambda *_: self._fetched(),
+                               on_error=lambda e: self._fetched(e))
+
+    def _fetched(self, err=None) -> None:
+        self._fetching = False
+        s = self._session()
+        if s is not None:
+            self._fill(s, err)
+            self._buttons()
+
+    def _export(self, open_it: bool) -> None:
+        s = self._session()
+        client = self._client()
+        if s is None or client is None:
+            return
+        dest = None
+        if not open_it:
+            stamp = time.strftime("%Y%m%d-%H%M", time.localtime(s.t0 or time.time()))
+            dest, _ = QFileDialog.getSaveFileName(self, "Save capture", f"{self.nv.label}-{s.proto.key}-{stamp}.pcap",
+                                                  "Packet capture (*.pcap)")
+            if not dest:
+                return
+        self.status.setText("Downloading the capture from CML…")
+
+        def done(path):
+            if open_it:
+                err = C.open_in_wireshark(path, C.WIRESHARK_FILTER.get(s.proto.key, ""))
+                self._notify(err or f"Opened in Wireshark: {path}", "warn" if err else "info")
+            else:
+                self._notify(f"Saved {path}", "info")
+            self._fill(s)
+
+        self.win.runner.submit(s.save_pcap, client, dest, on_done=done,
+                               on_error=lambda e: self._notify(f"Could not get the capture: {e}", "warn"))
+
+    def _notify(self, text: str, level: str) -> None:
+        self.status.setText(html.escape(text))
+        if hasattr(self.win, "notify"):
+            self.win.notify(text, level, 4000)
+
+    # ------------------------------------------------------------------ table
+    def _fill(self, s: C.CaptureSession | None, err=None) -> None:
+        if s is None:
+            self.status.setText("")
+            self.table.setVisible(False)
+            self.empty.setVisible(True)
+            return
+        now = time.time()
+        busy = [f"{next((c.label for c in s.links if c.link_id == lid), lid[:8])}: {why}"
+                for lid, why in s.errors.items()]
+        if s.running(now):
+            left = max(0, int(s.deadline - now))
+            head = (f"Capturing {s.proto.title} on {len(s.started)} link{'s' if len(s.started) != 1 else ''} · "
+                    f"{len(s.rows)} packet{'s' if len(s.rows) != 1 else ''} · {left} s left")
+        elif s.started:
+            head = (f"{s.proto.title} capture ended · {len(s.rows)} packet{'s' if len(s.rows) != 1 else ''} shown"
+                    + (f" (of {s.raw_count} captured)" if s.raw_count != len(s.rows) else ""))
+        else:
+            head = f"{s.proto.title} capture did not start"
+        if busy:
+            head += " · not captured: " + "; ".join(busy)
+        if s.took_over and s.running(now):
+            head += " · replaced an earlier capture on " + ", ".join(s.took_over)
+        if err is not None:
+            head += f" · read failed: {err}"
+        self.status.setText(html.escape(head))
+        show = bool(s.rows)
+        self.table.setVisible(show)
+        self.empty.setVisible(not show)
+        if not show:
+            self.empty.setText(f"No {s.proto.title} packets yet." if s.running(now) else
+                               f"No {s.proto.title} packets were seen on this router's links during the capture.")
+            return
+        hue = proto_hue(s.proto)
+        self.table.begin(key=(s.node_key, s.proto.key, s.t0))
+        for i, r in enumerate(s.rows):
+            self.table.insertRow(i)
+            cells = (f"{r.t:8.3f}", C.proto_label(s.proto, r.protocol), r.info, r.source, r.destination, r.link)
+            for c, text in enumerate(cells):
+                it = QTableWidgetItem(text)
+                if c == 1 and hue != T.NEUTRAL:
+                    it.setForeground(QColor(hue))
+                if c == 0:
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(i, c, it)
+        self.table.commit()
+        if s.running(now):
+            self.table.scrollToBottom()

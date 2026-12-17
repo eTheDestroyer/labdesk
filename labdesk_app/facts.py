@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Any, Generic, Iterable, TypeVar
 
 from .parsers.common import expand_iface, iface_key, short_iface
-from .parsers.ios import IP_ADDR_CMD
+from .parsers.ios import DMVPN_CMD, IP_ADDR_CMD
 
 T = TypeVar("T")
 
@@ -262,6 +262,24 @@ class BgpInfo:
 
 
 @dataclass
+class DmvpnPeer:
+    tunnel_ip: str
+    nbma: str | None         # the peer's public (underlay) address; None while NHRP has not resolved it
+    state: str               # UP | DOWN | NHRP | IKE | IPSEC
+    up: bool
+    uptime: str | None
+    static: bool             # S: configured mapping (a spoke's hub)
+    dynamic: bool            # D: learned by NHRP (registered spoke on a hub / spoke-to-spoke shortcut)
+
+
+@dataclass
+class DmvpnTunnel:
+    iface: str               # full device name (Tunnel0)
+    role: str | None         # 'hub' | 'spoke' | 'hub/spoke' (from 'Type:')
+    peers: list[DmvpnPeer] = field(default_factory=list)
+
+
+@dataclass
 class FhrpGroup:
     proto: Proto          # HSRP | VRRP
     iface: str            # full device name
@@ -488,6 +506,7 @@ class NodeFacts:
     ospf_nbrs: Fact[list[OspfNbr]] | None = None
     ospf_running: Fact[bool] | None = None
     bgp: Fact[BgpInfo] | None = None
+    dmvpn: Fact[list[DmvpnTunnel]] | None = None
     fhrp: Fact[list[FhrpGroup]] | None = None
     default_route: Fact[DefaultRoute] | None = None
     connected: Fact[dict[str, int]] | None = None     # iface_key -> prefixlen (show ip route connected)
@@ -1078,6 +1097,12 @@ def ios_facts_update(nf: NodeFacts, parsed: dict[str, Any], ts: float,
         nf.bgp = Fact(BgpInfo(d["active"], d["local_as"], d["rid"],
                               [BgpPeer(p["ip"], p["remote_as"], p["state"], p["established"], p["pfx_rcvd"],
                                        p["uptime"]) for p in d["peers"]]), T("show ip bgp summary"))
+    dm = ok(DMVPN_CMD)
+    if dm:
+        nf.dmvpn = Fact([DmvpnTunnel(t["iface"], t["type"],
+                                     [DmvpnPeer(p["tunnel_ip"], p["nbma"], p["state"], p["up"], p["uptime"],
+                                                p["static"], p["dynamic"]) for p in t["peers"]])
+                         for t in dm.data], T(DMVPN_CMD))
     rd, cef = ok("show ip route 0.0.0.0"), ok("show ip cef 0.0.0.0/0")
     if rd:
         nf.default_route = Fact(default_from_parse(rd.data, cef.data if cef else None, nf), T("show ip route 0.0.0.0"))
