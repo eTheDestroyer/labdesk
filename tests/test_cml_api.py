@@ -184,3 +184,73 @@ def test_path_components_are_quoted(client, fake):
                                         ("port3", "p3"), ("eth0", "eth0"), ("", "")])
 def test_short_ifname(long, short):
     assert short_ifname(long) == short
+
+
+def test_new_link_on_a_running_router_starts_its_port_live_instead_of_a_wipe():
+    """CML leaves a port that was not cabled at boot STOPPED: the cable is up, the router sees nothing.
+    Starting the port is enough (verified on CML 2.10.1); only a port that will not start needs a wipe."""
+    from labdesk_app.cml_api import CMLError, plug_in_live
+
+    class Stub:
+        def __init__(self, refuse=()):
+            self.calls, self.refuse = [], set(refuse)
+
+        def start_interface(self, lab, iid):
+            self.calls.append(("iface", iid))
+            if iid in self.refuse:
+                raise CMLError("nope", 400)
+
+        def start_link(self, lab, lid):
+            self.calls.append(("link", lid))
+
+    r3 = {"id": "r3", "label": "R3", "state": "BOOTED"}
+    r4 = {"id": "r4", "label": "R4", "state": "DEFINED_ON_CORE"}
+    r1 = {"id": "r1", "label": "R1", "state": "BOOTED"}
+    stopped = {"id": "i-r3", "state": "STOPPED"}
+    st = Stub()
+    assert plug_in_live(st, "L", {"id": "k1", "state": "DEFINED_ON_CORE"}, [(r4, {"id": "i-r4"}), (r3, stopped)]) == []
+    assert st.calls == [("iface", "i-r3")]                     # R4 is off: its port starts with it; no link start
+    st = Stub()
+    plug_in_live(st, "L", {"id": "k2", "state": "STARTED"}, [(r1, {"id": "i-r1", "state": "STARTED"}), (r3, stopped)])
+    assert st.calls == [("iface", "i-r3")]                     # already started port and link are left alone
+    st = Stub()
+    plug_in_live(st, "L", {"id": "k3", "state": "DEFINED_ON_CORE"}, [(r1, {"id": "i-r1", "state": "STOPPED"}),
+                                                                      (r3, stopped)])
+    assert st.calls == [("iface", "i-r1"), ("iface", "i-r3"), ("link", "k3")]
+    st = Stub(refuse={"i-r3"})
+    assert plug_in_live(st, "L", {"id": "k4", "state": "STARTED"}, [(r1, {"id": "i-r1"}), (r3, stopped)]) == [r3]
+
+
+def test_add_link_asks_for_a_wipe_only_when_the_port_will_not_start(tmp_path, monkeypatch):
+    from labdesk_app import config
+    from labdesk_app.cml_api import CMLError
+    from labdesk_app.controller import LabController
+    nodes = {"r3": {"id": "r3", "label": "R3", "state": "BOOTED", "node_definition": "iosv"},
+             "r4": {"id": "r4", "label": "R4", "state": "BOOTED", "node_definition": "iosv"}}
+
+    class Stub:
+        refuse = False
+
+        def node(self, lab, nid):
+            return dict(nodes[nid])
+
+        def link_nodes(self, lab, a, b):
+            return ({"id": "k1", "state": "STARTED"}, {"id": "i-" + a["id"], "label": "GigabitEthernet0/1",
+                                                       "state": "STOPPED"},
+                    {"id": "i-" + b["id"], "label": "GigabitEthernet0/0", "state": "STARTED"})
+
+        def start_interface(self, lab, iid):
+            if self.refuse:
+                raise CMLError("locked", 409)
+
+        def start_link(self, lab, lid):
+            pass
+
+    monkeypatch.setattr(config, "STATE_FILE", tmp_path / "state.json")
+    st = Stub()
+    c = LabController(st, config.State(tmp_path / "state.json"), telemetry=False)
+    c.lab_id = "L"
+    res = c.add_link("cml:r3", "cml:r4")
+    assert res.needs_restart == [] and "R3 Gi0/1 <-> R4 Gi0/0" in res.text
+    st.refuse = True
+    assert c.add_link("cml:r3", "cml:r4").needs_restart == [("cml:r3", "R3")]

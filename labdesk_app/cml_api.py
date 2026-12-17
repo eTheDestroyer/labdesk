@@ -359,6 +359,10 @@ class CMLClient:
     def clear_link_condition(self, lab_id: str, link_id: str) -> None:
         self.delete(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/condition")
 
+    def start_interface(self, lab_id: str, iface_id: str):
+        """Plug one port in on a running node (CML 2.10: the VM's NIC joins the link live, no wipe)."""
+        return self.put(f"/labs/{self._q(lab_id)}/interfaces/{self._q(iface_id)}/state/start", timeout=30)
+
     def start_link(self, lab_id: str, link_id: str):
         return self.put(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/state/start", timeout=30)
 
@@ -485,9 +489,34 @@ def _looks_locked(msg: str) -> bool:
 
 
 def node_needs_wipe_for_new_link(node: dict) -> bool:
-    """A node that has booted keeps a disk; links/interfaces added now may stay down
-    until it is wiped and restarted."""
+    """A node that has booted keeps a disk: a port it did not have at boot cannot be added (CML locks it).
+    Its existing ports can be cabled live - ``plug_in_live`` starts them (verified on CML 2.10.1: IOSv
+    Gi0/2 cabled to a running router went up/up in 'show ip interface brief' without a restart)."""
     return node.get("state") not in (None, "", "DEFINED_ON_CORE")
+
+
+def plug_in_live(client, lab_id: str, link: dict, ends: list[tuple[dict, dict]]) -> list[dict]:
+    """After a link was created: start the port on every running end (CML leaves a port that was not cabled
+    at boot STOPPED, so the cable is up but the router sees nothing) and the link itself.  Returns the
+    nodes whose port could not be started (only those need a wipe & restart)."""
+    failed = []
+    running = []
+    for node, iface in ends:
+        if node.get("state") not in ACTIVE_STATES:
+            continue
+        running.append(node)
+        if iface.get("state") == "STARTED" or not iface.get("id"):
+            continue
+        try:
+            client.start_interface(lab_id, iface["id"])
+        except CMLError:
+            failed.append(node)
+    if len(running) == len(ends) and link.get("id") and link.get("state") != "STARTED":
+        try:
+            client.start_link(lab_id, link["id"])
+        except CMLError:
+            pass                          # CML usually starts it by itself when both ends run
+    return failed
 
 
 # LinkConditionConfiguration (CML 2.10 OpenAPI, additionalProperties: false)

@@ -1671,9 +1671,9 @@ class MainWindow(QMainWindow):
             if confirm(
                     self, "Link added to a booted node", f"Wipe & restart {names} now?", "Wipe && Restart",
                     cancel="Keep Running",
-                    detail=f"{names} already booted. CML adds the new interface, but it usually stays DOWN inside the "
-                    "running VM until the node is wiped and restarted. The running config is lost; the startup "
-                    "config is re-applied."):
+                    detail=f"{names} is running and CML would not switch the new port on live, so it stays DOWN "
+                    "until the node is wiped and restarted. The running config is lost; the startup config is "
+                    "re-applied."):
                 for key, lbl in res.needs_restart:
                     self.log(f"wipe & restart {lbl}")
                     self.runner.submit(self.ctl.wipe_and_restart, key, on_error=self.on_error(f"restart {lbl}", True))

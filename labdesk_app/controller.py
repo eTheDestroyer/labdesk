@@ -16,6 +16,7 @@ import yaml
 from . import cloud, config, kvm, launchers, validate
 from .catalog import BY_KEY, NON_COUNTING_DEFS, DeviceType, default_config, next_label, type_for_cml_node
 from .cml_api import (ACTIVE_STATES, CMLClient, CMLError, NodeLockedError, Snapshot, node_needs_wipe_for_new_link,
+                      plug_in_live,
                       short_ifname)
 
 
@@ -92,7 +93,8 @@ def _invalidating(fn):
 class LinkResult:
     link_key: str
     text: str
-    needs_restart: list[tuple[str, str]] = field(default_factory=list)   # (key, label) of booted nodes
+    needs_restart: list[tuple[str, str]] = field(default_factory=list)   # (key, label): booted nodes whose
+    #                                            new port could not be started live (only then: wipe & restart)
 
 
 @dataclass
@@ -562,7 +564,7 @@ class LabController:
             res = LinkResult(f"cml:{link.get('id')}",
                              f"link {na['label']} {short_ifname(ia.get('label', ''))} <-> "
                              f"{nb['label']} {short_ifname(ib.get('label', ''))}")
-            for n in (na, nb):
+            for n in plug_in_live(self.client, lab_id, link, [(na, ia), (nb, ib)]):
                 if n.get("node_definition") not in NON_COUNTING_DEFS and node_needs_wipe_for_new_link(n):
                     res.needs_restart.append((f"cml:{n['id']}", n["label"]))
             return res
@@ -603,6 +605,7 @@ class LabController:
         lab = self.state.lab(lab_id)
         meta = lab["kvm"][vm]
         node = self.client.node(lab_id, cml_node_id)
+        unplugged: list[dict] = []
         if node.get("node_definition") == "external_connector":
             conn = node
         else:
@@ -617,6 +620,7 @@ class LabController:
                 f"{short_ifname(ia.get('label', ''))} to it")
             if self.client.node_state(lab_id, node["id"]) in ACTIVE_STATES:
                 self.client.start_node(lab_id, conn["id"])
+            unplugged = plug_in_live(self.client, lab_id, link, [(node, ia)])
         mac, ifname = self._attach(vm, "default")
         lab["kvm_links"].append({"a": f"kvm:{vm}", "b": f"cml:{conn['id']}", "net": "default", "mac_a": mac,
                                  "label_a": ifname, "label_b": "", "connector": conn["id"]})
@@ -624,7 +628,7 @@ class LabController:
         res = LinkResult(f"kvm:{len(lab['kvm_links']) - 1}",
                          f"link {vm} {ifname} <-> {conn['label']} (System Bridge = host virbr0, "
                          "shared L2 with every bridged device)")
-        if node.get("node_definition") not in NON_COUNTING_DEFS and node_needs_wipe_for_new_link(node):
+        if unplugged and node.get("node_definition") not in NON_COUNTING_DEFS and node_needs_wipe_for_new_link(node):
             res.needs_restart.append((f"cml:{node['id']}", node["label"]))
         return res
 
