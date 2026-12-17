@@ -2167,7 +2167,7 @@ class MainWindow(QMainWindow):
                 destructive=False, detail="Its show commands (and their output) will appear in your console window."):
             self.update_inspector()
             return
-        self._tele().set_probe_while_open(key, on)
+        self.ctl.set_probe_while_open(key, on)
         self.poll()
 
     def _action(self, what: str, fn, *args, on_ok=None, **kw):

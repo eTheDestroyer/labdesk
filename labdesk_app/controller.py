@@ -330,6 +330,7 @@ class LabController:
             kvm_mgmt[key] = ip or self._kvm_ip_cache.get(key)
         kvm_mgmt = {k: v for k, v in kvm_mgmt.items() if v}
         self.telemetry.kvm_mgmt = kvm_mgmt
+        self.telemetry.probe_while_open = set(lab_state.get("probe_while_open") or [])
         topo, consoles = topology_from_snapshot(snap.lab, snap.nodes, snap.links, snap.interfaces,
                                                 lab_state["kvm"], lab_state["kvm_links"], kvm_states, kvm_mgmt)
         for nk, n in topo.nodes.items():           # console keys not in the node payload: fetch once
@@ -1139,6 +1140,20 @@ class LabController:
         else:
             lab["mgmt"][key] = {"ip": validate.host(ip), "user": validate.username(user or "admin")}
         self.state.save()
+
+    def set_probe_while_open(self, key: str, on: bool) -> None:
+        """Keep probing a node while its console is open; remembered per lab in state.json so the
+        links stay live (green) after LabDesk restarts with the console reopened."""
+        lab = self.state.lab(self._lab())
+        keys = set(lab.get("probe_while_open") or [])
+        (keys.add if on else keys.discard)(key)
+        if keys:
+            lab["probe_while_open"] = sorted(keys)
+        else:
+            lab.pop("probe_while_open", None)
+        self.state.save()
+        if self.telemetry is not None:
+            self.telemetry.set_probe_while_open(key, on)
 
     def _lab(self) -> str:
         if not self.lab_id:
