@@ -117,15 +117,24 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def test_dialog_switches_between_packet_and_model(app):
+def test_dialog_is_simple_packet_answer_and_header(app):
     from labdesk_app.ui.packet_view import PacketDialog
     dlg = PacketDialog(None, P.decode(_dmvpn_tcp(1360), "Packet #3 · BGP"), P.TunnelSettings(), "R1 ↔ R3")
-    assert dlg.b_this.isChecked() and "Packet #3" in dlg.title.text() and "✓" in dlg.notes.text()
-    assert len(dlg.bar._brackets()) == 3 and dlg.table.rowCount() > 6
+    assert dlg.b_this.isChecked() and dlg.title.text() == "Packet #3 · BGP"
+    assert "✓ Fits - no fragmentation" in dlg.answer.text()
+    assert dlg.why.text() == "1360 data + 40 headers = 1400 (limit 1400)  →  + 28 tunnel = 1428 on the cable (max 1500)"
+    assert dlg.grid.layer.title == "Outer IPv4" and len(dlg.grid.rows) == 5          # RFC 791: five 32-bit rows
+    assert [c[0] for c in dlg.grid.rows[3]] == ["SOURCE IP ADDRESS"] and dlg.grid.rows[3][0][1] == "192.0.2.1"
+    assert all(sum(c[2] for c in row) == 32 for row in dlg.grid.rows)
+    dlg.bar.picked.emit(2)                                                          # click the GRE box
+    assert dlg.grid.layer.key == "gre" and ("KEY", "100000", 32) in dlg.grid.rows[1]
+    dlg.bar.picked.emit(5)                                                          # data: one block
+    assert dlg.grid.rows == [[("BGP", "1360 bytes", 32, 10880)]]
     dlg.b_full.setChecked(True)
-    dlg.mss.setValue(1400)                                   # 1400 + 40 > ip mtu 1400
-    assert "Full-size" in dlg.title.text() and "✕" in dlg.notes.text()
-    dlg.grab()                                               # paints without errors
+    assert dlg.title.text() == "Biggest packet the tunnel carries"
+    dlg.grab()                                                                      # paints without errors
+    big = PacketDialog(None, P.decode(_dmvpn_tcp(1420)), P.TunnelSettings(), "")
+    assert "✕ Too big for the tunnel: 1460 bytes (limit 1400)" in big.answer.text()
     only_model = PacketDialog(None, None, P.TunnelSettings(), "")
     assert only_model.b_full.isChecked() and not only_model.b_this.isEnabled()
     only_model.grab()
@@ -159,3 +168,47 @@ def test_capture_card_show_packet_reads_that_frame(app, tmp_path, monkeypatch):
     a, s, sub = popped[-1]
     assert a.title == "Packet #2 · BGP" and a.tcp_data == 1360 and "UPDATE" in sub
     assert (s.mtu, s.mss) == (1400, 1360)
+
+
+def test_endpoints_from_tunnel_config_and_show_dmvpn():
+    from labdesk_app.facts import IfFact
+    r3_cfg = ("interface GigabitEthernet0/1\n ip address 13.13.13.3 255.255.255.0\n!\ninterface Tunnel0\n"
+              " ip address 172.16.0.3 255.255.255.0\n tunnel source GigabitEthernet0/1\n tunnel key 100000\n!\n")
+    r3 = SimpleNamespace(ifaces=[IfFact("GigabitEthernet0/1", "Gi0/1", ip="13.13.13.3"),
+                                 IfFact("Tunnel0", "Tu0", ip="172.16.0.3")], dmvpn=None, config_text=r3_cfg)
+    r1 = SimpleNamespace(ifaces=[], config_text=None,                       # R1 not read yet: its hub says it
+                         dmvpn=None)
+    hub = SimpleNamespace(ifaces=[], config_text=None, dmvpn=[{"short": "Tu0", "peers": [
+        {"name": "R1", "tunnel_ip": "172.16.0.1", "nbma": "31.31.31.1"}]}])
+    eps = P.endpoints([("R3", r3), ("R1", r1), ("HUB", hub)])
+    assert (eps[0].tunnel_ip, eps[0].nbma, eps[0].source_if, eps[0].iface) == ("172.16.0.3", "13.13.13.3", "Gi0/1", "Tu0")
+    assert (eps[1].tunnel_ip, eps[1].nbma) == ("172.16.0.1", "31.31.31.1")
+    a = P.model(P.TunnelSettings(), eps[0], eps[1])
+    assert P.addresses(a) == [("Outer (underlay)", P.G_UNDERLAY, "13.13.13.3 (R3 Gi0/1)", "31.31.31.1 (R1)"),
+                              ("Inner (in the tunnel)", P.G_INNER, "172.16.0.3 (R3 Tu0)", "172.16.0.1 (R1)")]
+    assert P.addresses(P.decode(_dmvpn_tcp(10)))[0][2:] == ("192.0.2.1", "198.51.100.1")
+
+
+def test_dialog_shows_source_and_destination(app):
+    from labdesk_app.ui.packet_view import PacketDialog
+    eps = [P.Endpoint("R3", "172.16.0.3", "13.13.13.3", "Tu0", "Gi0/1"), P.Endpoint("R1", "172.16.0.1", "31.31.31.1")]
+    dlg = PacketDialog(None, None, P.TunnelSettings(), "", eps)
+    text = dlg.addr.text()
+    assert "On the cable" in text and "13.13.13.3 (R3 Gi0/1)" in text and "Inside the tunnel" in text
+    assert "172.16.0.1 (R1)" in text
+    real = PacketDialog(None, P.decode(_dmvpn_tcp(10)), P.TunnelSettings(), "", eps)
+    assert "192.0.2.1" in real.addr.text() and "10.0.0.1" in real.addr.text()
+    hello = PacketDialog(None, P.decode(_eth(_ip("10.1.1.1", "224.0.0.10", 88, b"\x02" * 40))), P.TunnelSettings())
+    assert "From" in hello.addr.text() and "Not inside the tunnel" in hello.answer.text()
+
+def test_header_grids_are_32_bits_wide():
+    for a in (P.decode(_dmvpn_tcp(1360, mss=1360, syn=True)), P.model(P.TunnelSettings(ipsec=True))):
+        for lay in a.layers:
+            for row in P.header_grid(lay):
+                assert sum(c[2] for c in row) == 32, (lay.title, row)
+    tcp = P.header_grid(P.decode(_dmvpn_tcp(0, mss=1360, syn=True)).layers[4])
+    assert tcp[3][1] == ("FLAGS", "SYN", 12) and tcp[-1] == [("OPTIONS", "1360 B", 32, 32)]
+    eth = P.header_grid(P.decode(_dmvpn_tcp(0)).layers[0])
+    assert [P.cell_bits(r[0]) for r in eth] == [48, 48, 16]          # a MAC is 48 bits, the EtherType 16
+    inner = P.header_grid(P.model(P.TunnelSettings()).layers[3])
+    assert inner[2][1] == ("PROTOCOL", "6 TCP", 8) and inner[0][3] == ("TOTAL LENGTH", "1400 B", 16)

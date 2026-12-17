@@ -38,6 +38,7 @@ class Layer:
     group: str                   # G_*
     fields: list[tuple[str, str]] = field(default_factory=list)
     approx: bool = False         # a model size that depends on the cipher (ESP)
+    raw: bytes = b""             # the header bytes as captured (header_grid reads every field from them)
 
 
 @dataclass
@@ -123,12 +124,12 @@ def decode(frame: bytes, title: str = "") -> Anatomy:
         return a
     etype = struct.unpack("!H", frame[12:14])[0]
     a.layers.append(Layer("eth", "Ethernet", 14, G_WIRE, [("dst MAC", _mac(frame[0:6])), ("src MAC", _mac(frame[6:12])),
-                                                           ("type", f"0x{etype:04x}")]))
+                                                           ("type", f"0x{etype:04x}")], raw=frame[0:14]))
     off = 14
     if etype == 0x8100 and len(frame) >= 18:
         vid = struct.unpack("!H", frame[14:16])[0] & 0x0FFF
         etype = struct.unpack("!H", frame[16:18])[0]
-        a.layers.append(Layer("vlan", "802.1Q", 4, G_WIRE, [("VLAN", str(vid))]))
+        a.layers.append(Layer("vlan", "802.1Q", 4, G_WIRE, [("VLAN", str(vid))], raw=frame[12:16]))
         off = 18
     end = len(frame)
     if etype == 0x0800:
@@ -160,7 +161,8 @@ def _ipv4(b: bytes, off: int, a: Anatomy, outer: bool) -> int:
     flags = ("DF " if frag & 0x4000 else "") + ("MF" if frag & 0x2000 else "")
     a.layers.append(Layer("ip", title, ihl, group, [
         ("source", src), ("destination", dst), ("protocol", f"{proto} ({IP_PROTOS.get(proto, '?')})"),
-        ("total length", f"{total} B"), ("TTL", str(ttl)), ("ID", str(ident)), ("flags", flags.strip() or "-")]))
+        ("total length", f"{total} B"), ("TTL", str(ttl)), ("ID", str(ident)), ("flags", flags.strip() or "-")],
+        raw=b[off:off + ihl]))
     if is_outer:
         a.outer_ip, a.tunnelled = total, True
     elif inner:
@@ -199,7 +201,7 @@ def _gre(b: bytes, p: int, end: int, a: Anatomy) -> None:
         q += 4
     if flags & 0x1000 and q + 4 <= end:
         fields.append(("sequence", str(struct.unpack("!I", b[q:q + 4])[0])))
-    a.layers.append(Layer("gre", "GRE + key" if flags & 0x2000 else "GRE", size, G_TUNNEL, fields))
+    a.layers.append(Layer("gre", "GRE + key" if flags & 0x2000 else "GRE", size, G_TUNNEL, fields, raw=b[p:p + size]))
     p += size
     if ptype == 0x0800:
         _ipv4(b, p, a, outer=False)
@@ -210,7 +212,8 @@ def _gre(b: bytes, p: int, end: int, a: Anatomy) -> None:
 def _esp(b: bytes, p: int, end: int, a: Anatomy) -> None:
     a.protected, a.tunnelled = True, True
     spi, seq = struct.unpack("!II", b[p:p + 8]) if p + 8 <= end else (0, 0)
-    a.layers.append(Layer("esp", "ESP header", 8, G_TUNNEL, [("SPI", f"0x{spi:08x}"), ("sequence", str(seq))]))
+    a.layers.append(Layer("esp", "ESP header", 8, G_TUNNEL, [("SPI", f"0x{spi:08x}"), ("sequence", str(seq))],
+                          raw=b[p:p + 8]))
     if end > p + 8:
         a.layers.append(Layer("enc", "Encrypted (IV + GRE + inner packet + ESP trailer + ICV)", end - p - 8, G_TUNNEL,
                               [("why", "IPsec hides the GRE header and the inner packet")]))
@@ -240,7 +243,7 @@ def _tcp(b: bytes, p: int, end: int, a: Anatomy) -> None:
             a.syn_mss = struct.unpack("!H", b[o + 2:o + 4])[0]
             fields.append(("MSS option", f"{a.syn_mss} B"))
         o += max(ln, 2)
-    a.layers.append(Layer("tcp", "TCP", doff, G_TRANSPORT, fields))
+    a.layers.append(Layer("tcp", "TCP", doff, G_TRANSPORT, fields, raw=b[p:p + doff]))
     data = max(0, end - p - doff)
     a.tcp_data = data
     if data:
@@ -256,7 +259,7 @@ def _udp(b: bytes, p: int, end: int, a: Anatomy) -> None:
     sport, dport = struct.unpack("!HH", b[p:p + 4])
     nat_t = 4500 in (sport, dport)
     a.layers.append(Layer("udp", "UDP (NAT-T)" if nat_t else "UDP", 8,
-                          G_TUNNEL if nat_t else G_TRANSPORT, [("ports", f"{sport} → {dport}")]))
+                          G_TUNNEL if nat_t else G_TRANSPORT, [("ports", f"{sport} → {dport}")], raw=b[p:p + 8]))
     p += 8
     if nat_t and end - p >= 4 and b[p:p + 4] != b"\x00\x00\x00\x00":
         _esp(b, p, end, a)
@@ -265,14 +268,94 @@ def _udp(b: bytes, p: int, end: int, a: Anatomy) -> None:
         a.layers.append(Layer("data", app, end - p, G_TUNNEL if app.startswith("ISAKMP") else G_DATA))
 
 
+# ------------------------------------------------------------------------------------------ endpoints
+@dataclass
+class Endpoint:
+    """One router's ends of the tunnel: its tunnel (overlay) address and its NBMA (underlay / public) address."""
+    label: str
+    tunnel_ip: str | None = None
+    nbma: str | None = None
+    iface: str = ""              # Tu0
+    source_if: str = ""          # Gi0/0 (tunnel source)
+
+    def text(self, which: str) -> str:
+        ip = self.nbma if which == "outer" else self.tunnel_ip
+        where = self.source_if if which == "outer" else self.iface
+        return f"{ip or '?'} ({self.label}{' ' + where if where else ''})"
+
+
+def _tunnel_block(cfg: str | None) -> tuple[str, list[str]]:
+    name, lines = "", []
+    for line in (cfg or "").splitlines():
+        if not line.startswith(" "):
+            if name:
+                break
+            m = _IF_RE.match(line.strip())
+            name = m.group(1) if m else ""
+        elif name:
+            lines.append(line.strip())
+    return name, lines
+
+
+def _iface_ip(nt, name: str) -> tuple[str | None, str]:
+    """(IPv4, short name) of an interface named in the config ('GigabitEthernet0/0' or 'Gi0/0')."""
+    want = name.lower().replace(" ", "")
+    for f in getattr(nt, "ifaces", None) or []:
+        if want in ((getattr(f, "name", "") or "").lower(), (getattr(f, "short", "") or "").lower()):
+            return getattr(f, "ip", None), getattr(f, "short", "") or name
+    return None, name
+
+
+def endpoints(ends: list[tuple[str, object]]) -> list[Endpoint]:
+    """The two routers of a cable as tunnel endpoints, from their Tunnel interface, 'tunnel source' and what
+    'show dmvpn' on the other end reports (tunnel address + NBMA address of each peer)."""
+    out = []
+    for label, nt in ends:
+        ep = Endpoint(label)
+        for f in getattr(nt, "ifaces", None) or []:
+            if (getattr(f, "name", "") or "").lower().startswith("tunnel") and getattr(f, "ip", None):
+                ep.tunnel_ip, ep.iface = f.ip, f.short
+                break
+        for t in getattr(nt, "dmvpn", None) or []:
+            ep.iface = ep.iface or t.get("short", "")
+        name, lines = _tunnel_block(getattr(nt, "config_text", None))
+        if name and not ep.iface:
+            ep.iface = name
+        for ln in lines:
+            if not ep.tunnel_ip and (m := re.match(r"ip address (\d+\.\d+\.\d+\.\d+)", ln)):
+                ep.tunnel_ip = m.group(1)
+            if (m := re.match(r"tunnel source (\S+)", ln)):
+                src = m.group(1)
+                if re.match(r"\d+\.\d+\.\d+\.\d+$", src):
+                    ep.nbma = src
+                else:
+                    ep.nbma, ep.source_if = _iface_ip(nt, src)
+        out.append(ep)
+    for ep in out:                                # what the other routers' 'show dmvpn' says about this one
+        for label, nt in ends:
+            if label == ep.label:
+                continue
+            for t in getattr(nt, "dmvpn", None) or []:
+                for peer in t.get("peers") or []:
+                    if peer.get("name") == ep.label or (ep.tunnel_ip and peer.get("tunnel_ip") == ep.tunnel_ip):
+                        ep.tunnel_ip = ep.tunnel_ip or peer.get("tunnel_ip")
+                        ep.nbma = ep.nbma or peer.get("nbma")
+    return out
+
+
 # ------------------------------------------------------------------------------------------- model
-def model(s: TunnelSettings) -> Anatomy:
-    """The biggest TCP segment through the tunnel: MSS bytes of data, full inner packet, GRE, outer IP."""
+def model(s: TunnelSettings, src: Endpoint | None = None, dst: Endpoint | None = None) -> Anatomy:
+    """The biggest TCP segment through the tunnel: MSS bytes of data, full inner packet, GRE, outer IP.
+    ``src`` / ``dst``: the routers it goes between (their real addresses when LabDesk has read them)."""
     data = max(0, s.mss)
     inner = data + 40
     gre = 8 if s.key else 4
+    o_src = src.text("outer") if src else "hub / spoke NBMA (public) address"
+    o_dst = dst.text("outer") if dst else "the other end's NBMA (public) address"
+    i_src = src.text("inner") if src else "tunnel address of this router"
+    i_dst = dst.text("inner") if dst else "tunnel address of the peer"
     layers = [Layer("eth", "Ethernet", 14, G_WIRE), Layer("ip", "Outer IPv4", 20, G_UNDERLAY,
-                                                          [("source", "hub / spoke NBMA (public) address"),
+                                                          [("source", o_src), ("destination", o_dst),
                                                            ("protocol", "50 (ESP)" if s.ipsec else "47 (GRE)")])]
     if s.ipsec:
         # transport mode, AES-CBC (16 B IV, 16 B blocks) + HMAC-SHA (12 B ICV): pad GRE+inner+2 to 16 B
@@ -281,8 +364,8 @@ def model(s: TunnelSettings) -> Anatomy:
         layers.append(Layer("esp", "ESP header + IV", 8 + 16, G_TUNNEL, [("cipher", "AES-CBC (example)")], approx=True))
     layers.append(Layer("gre", "GRE + key" if s.key else "GRE", gre, G_TUNNEL,
                         [("carries", "0x0800 (IPv4)")] + ([("tunnel key", "present: +4 B ('tunnel key N')")] if s.key else [])))
-    layers += [Layer("ip", "Inner IPv4", 20, G_INNER, [("source", "host / loopback behind the router"),
-                                                       ("total length", f"{inner} B")]),
+    layers += [Layer("ip", "Inner IPv4", 20, G_INNER, [("source", i_src), ("destination", i_dst),
+                                                       ("protocol", "6 (TCP)"), ("total length", f"{inner} B")]),
                Layer("tcp", "TCP", 20, G_TRANSPORT, [("MSS", f"{s.mss} (ip tcp adjust-mss)")]),
                Layer("data", "Data", data, G_DATA)]
     outer = 20 + gre + inner
@@ -290,8 +373,119 @@ def model(s: TunnelSettings) -> Anatomy:
         layers.append(Layer("esptr", "ESP trailer + ICV", pad + 2 + 12, G_TUNNEL,
                             [("padding", f"{pad} B"), ("ICV", "12 B (HMAC-SHA)")], approx=True))
         outer = 20 + 24 + gre + inner + pad + 2 + 12
+    layers[1].fields.append(("total length", f"{outer} B"))
     return Anatomy(layers, 14 + outer, f"Full-size TCP segment · ip mtu {s.mtu} · adjust-mss {s.mss}", model=True,
                    inner_ip=inner, outer_ip=outer, tcp_data=data, tunnelled=True, protected=s.ipsec)
+
+
+# ------------------------------------------------------------------------------------------ grid
+Cell = tuple  # (LABEL, value, bits[, real bits]) - drawn 'bits' wide in a 32-bit row; 'real bits' when the field
+#               is longer than the space it is drawn in (a 48-bit MAC on one row, a 128-bit IV)
+
+
+def cell_bits(c: Cell) -> int:
+    """The field's real size in bits."""
+    return c[3] if len(c) > 3 else c[2]
+
+
+def _flags_word(fl: int) -> str:
+    return " ".join(n for m, n in ((0x02, "SYN"), (0x10, "ACK"), (0x08, "PSH"), (0x01, "FIN"), (0x04, "RST"),
+                                   (0x20, "URG")) if fl & m) or "-"
+
+
+def header_grid(lay: Layer) -> list[list[Cell]]:
+    """The header as rows of 32 bits (field name, value, width in bits) - captured bytes when there are,
+    otherwise the model's values.  [] for data / encrypted / padding (drawn as one block)."""
+    f, r = dict(lay.fields), lay.raw
+    if lay.key == "ip":
+        if len(r) >= 20:
+            vihl, tos, total, ident, frag, ttl, proto, csum = struct.unpack("!BBHHHBBH", r[:12])
+            src, dst = _ip(r[12:16]), _ip(r[16:20])
+        else:
+            vihl, tos, ident, frag, csum = 0x45, 0, None, 0x4000, None
+            total = int(re.sub(r"\D", "", f.get("total length", "")) or (20 + lay.size))
+            proto = int((f.get("protocol") or "47").split()[0])
+            ttl, src, dst = 255, f.get("source", "?"), f.get("destination", "?")
+        flags = " ".join(n for m, n in ((0x4000, "DF"), (0x2000, "MF")) if frag & m) or "0"
+        rows = [[("VERSION", str(vihl >> 4), 4), ("HEADER LENGTH", f"{vihl & 15} × 4 = {(vihl & 15) * 4} B", 4),
+                 ("TYPE OF SERVICE", f"0x{tos:02x}", 8), ("TOTAL LENGTH", f"{total} B", 16)],
+                [("IDENTIFICATION", str(ident) if ident is not None else "set per packet", 16), ("FLAGS", flags, 3),
+                 ("FRAGMENT OFFSET", str((frag & 0x1FFF) * 8), 13)],
+                [("TIME TO LIVE", str(ttl), 8), ("PROTOCOL", f"{proto} {IP_PROTOS.get(proto, '')}".strip(), 8),
+                 ("HEADER CHECKSUM", f"0x{csum:04x}" if csum is not None else "computed", 16)],
+                [("SOURCE IP ADDRESS", src, 32)], [("DESTINATION IP ADDRESS", dst, 32)]]
+        if len(r) > 20:
+            rows.append([("OPTIONS", f"{len(r) - 20} B", 32, (len(r) - 20) * 8)])
+        return rows
+    if lay.key == "gre":
+        if len(r) >= 4:
+            fl, ptype = struct.unpack("!HH", r[:4])
+        else:
+            fl, ptype = (0x2000 if "tunnel key" in f else 0), 0x0800
+        bits = "".join(n for m, n in ((0x8000, "C"), (0x2000, "K"), (0x1000, "S")) if fl & m) or "none"
+        rows = [[("FLAGS (C K S)", bits, 13), ("VERSION", str(fl & 7), 3),
+                 ("PROTOCOL TYPE", f"0x{ptype:04x} {GRE_TYPES.get(ptype, '')}".strip(), 16)]]
+        q = 4
+        for m, name in ((0x8000, "CHECKSUM"), (0x2000, "KEY"), (0x1000, "SEQUENCE NUMBER")):
+            if fl & m:
+                val = str(struct.unpack("!I", r[q:q + 4])[0]) if len(r) >= q + 4 else \
+                    ("tunnel key N (same on every router of the cloud)" if name == "KEY" else "-")
+                rows.append([(name, val, 32)])
+                q += 4
+        return rows
+    if lay.key == "tcp":
+        if len(r) >= 20:
+            sport, dport, seq, ack, offf, win, csum, urg = struct.unpack("!HHIIHHHH", r[:20])
+            fl = offf & 0x01FF
+            rows = [[("SOURCE PORT", str(sport), 16), ("DESTINATION PORT", str(dport), 16)],
+                    [("SEQUENCE NUMBER", str(seq), 32)], [("ACKNOWLEDGMENT NUMBER", str(ack), 32)],
+                    [("DATA OFFSET", f"{offf >> 12} × 4 = {(offf >> 12) * 4} B", 4), ("FLAGS", _flags_word(fl), 12),
+                     ("WINDOW", str(win), 16)],
+                    [("CHECKSUM", f"0x{csum:04x}", 16), ("URGENT POINTER", str(urg), 16)]]
+            if len(r) > 20:
+                rows.append([("OPTIONS", f.get("MSS option", f"{len(r) - 20} B"), 32, (len(r) - 20) * 8)])
+            return rows
+        return [[("SOURCE PORT", "client port", 16), ("DESTINATION PORT", "server port", 16)],
+                [("SEQUENCE NUMBER", "-", 32)], [("ACKNOWLEDGMENT NUMBER", "-", 32)],
+                [("DATA OFFSET", "5 × 4 = 20 B", 4), ("FLAGS", "ACK PSH", 12), ("WINDOW", "-", 16)],
+                [("CHECKSUM", "computed", 16), ("URGENT POINTER", "0", 16)],
+                [("MSS (in the SYN)", f.get("MSS", "-"), 32)]]
+    if lay.key == "udp" and len(r) >= 8:
+        sport, dport, ln, csum = struct.unpack("!HHHH", r[:8])
+        return [[("SOURCE PORT", str(sport), 16), ("DESTINATION PORT", str(dport), 16)],
+                [("LENGTH", f"{ln} B", 16), ("CHECKSUM", f"0x{csum:04x}", 16)]]
+    if lay.key == "esp":
+        if len(r) >= 8:
+            spi, seq = struct.unpack("!II", r[:8])
+            return [[("SECURITY PARAMETERS INDEX (SPI)", f"0x{spi:08x}", 32)], [("SEQUENCE NUMBER", str(seq), 32)]]
+        return [[("SECURITY PARAMETERS INDEX (SPI)", "per IPsec SA", 32)], [("SEQUENCE NUMBER", "counts up", 32)],
+                [("INITIALIZATION VECTOR", "16 B (AES-CBC)", 32, 128)]]
+    if lay.key == "eth":
+        if len(r) >= 14:
+            et = struct.unpack("!H", r[12:14])[0]
+            dmac, smac = _mac(r[0:6]), _mac(r[6:12])
+        else:
+            et, dmac, smac = 0x0800, "next hop's MAC", "this router's MAC"
+        names = {0x0800: "IPv4", 0x0806: "ARP", 0x86DD: "IPv6", 0x8100: "802.1Q"}
+        return [[("DESTINATION MAC", dmac, 32, 48)], [("SOURCE MAC", smac, 32, 48)],
+                [("ETHERTYPE", f"0x{et:04x} {names.get(et, '')}".strip(), 32, 16)]]
+    if lay.key == "vlan" and len(r) >= 4:
+        tci = struct.unpack("!H", r[2:4])[0]
+        return [[("TPID", "0x8100", 16), ("PRIORITY", str(tci >> 13), 3), ("DEI", str((tci >> 12) & 1), 1),
+                 ("VLAN ID", str(tci & 0x0FFF), 12)]]
+    return []
+
+
+def addresses(a: Anatomy) -> list[tuple[str, str, str, str]]:
+    """[(which, group, source, destination)] of the IP headers in ``a``, outer first."""
+    out = []
+    for lay in a.layers:
+        if lay.key != "ip":
+            continue
+        f = dict(lay.fields)
+        which = {"Outer IPv4": "Outer (underlay)", "Inner IPv4": "Inner (in the tunnel)"}.get(lay.title, "IP")
+        out.append((which, lay.group, f.get("source", "?"), f.get("destination", "?")))
+    return out
 
 
 # ------------------------------------------------------------------------------------------- check
@@ -334,6 +528,31 @@ def checks(a: Anatomy, s: TunnelSettings) -> list[Check]:
     elif not a.tunnelled:
         out.append(Check(None, "not tunnelled: this packet crosses the cable as it is (no GRE / IPsec around it)"))
     return out
+
+
+def verdict(a: Anatomy, s: TunnelSettings) -> tuple[bool | None, str, str]:
+    """The one answer the window shows: (ok, headline, why) - fits the tunnel or not, in plain words."""
+    if a.protected:
+        return None, "Encrypted with IPsec", "The inside of this packet is hidden - only its size can be seen."
+    if not a.tunnelled:
+        return None, "Not inside the tunnel", "This packet travels the cable as it is (no GRE around it)."
+    inner, outer = a.inner_ip or 0, a.outer_ip or 0
+    tunnel_hdrs = outer - inner
+    if inner > s.mtu:
+        return False, f"Too big for the tunnel: {inner} bytes (limit {s.mtu})", \
+            f"ip mtu is {s.mtu}, so the router has to cut this packet in pieces (fragment) or drop it."
+    if outer > PHYSICAL_MTU:
+        return False, f"Too big for the cable: {outer} bytes (limit {PHYSICAL_MTU})", \
+            f"The tunnel adds {tunnel_hdrs} bytes - lower ip mtu so that {s.mtu} + {tunnel_hdrs} ≤ {PHYSICAL_MTU}."
+    if a.tcp_data is not None and a.tcp_data > s.mss:
+        return False, f"More TCP data than adjust-mss allows: {a.tcp_data} bytes (limit {s.mss})", \
+            "The sender did not get the clamped MSS - check 'ip tcp adjust-mss' on the tunnel."
+    if a.tcp_data is not None and a.tcp_data:
+        why = (f"{a.tcp_data} data + 40 headers = {inner} (limit {s.mtu})  →  + {tunnel_hdrs} tunnel = "
+               f"{outer} on the cable (max {PHYSICAL_MTU})")
+    else:
+        why = f"{inner} inside + {tunnel_hdrs} tunnel = {outer} on the cable (max {PHYSICAL_MTU})"
+    return True, f"Fits - no fragmentation", why
 
 
 # ------------------------------------------------------------------------------------------ config

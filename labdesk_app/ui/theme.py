@@ -80,6 +80,13 @@ PROTO_HUES = {
     "STP": "#B45309",            # spanning tree = amber/brown family (the BLK marker is amber too)
     "ROOT": "#A16207",
 }
+# Capture ▸ Show packet: header diagrams (RFC-style 32-bit rows) - navy card, cyan rules, the same in both themes
+HEADER_GRID = {"bg": "#0B1D38", "bg2": "#0E2547", "line": "#2BA8E8", "label": "#8FC9EE", "value": "#FFFFFF",
+               "ruler": "#5F8DB3", "window": "#071428", "panel": "#0B1D38", "muted": "#8EA9C6",
+               "ok": "#4CC38A", "bad": "#FF6369", "accent_text": "#04121F"}
+# packet layers on that navy window (bright enough for 4.5:1 text on #071428)
+PACKET_HUES = {"wire": "#9AA6B8", "underlay": "#A5B4CC", "tunnel": "#E879F9", "inner": "#38BDF8",
+               "transport": "#2DD4BF", "data": "#7C8DA6"}
 DMVPN_PIPE_ALPHA = 0.30         # the translucent band around a hub <-> spoke DMVPN tunnel
 DMVPN_PIPE_W = 9.0
 STP_BLOCK = "#D97706"            # STP-blocked end cap (hatched, labelled - never colour-only)

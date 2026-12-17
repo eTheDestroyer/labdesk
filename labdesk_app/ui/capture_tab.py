@@ -130,7 +130,7 @@ class CaptureTab(QWidget):
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setMinimumHeight(64)
         v.addWidget(self.empty)
-        self.table = make_table(["Time", "Proto", "Info", "Source", "Destination", "Link"])
+        self.table = make_table(["Time", "Proto", "Source", "Destination", "Info", "Link"])   # addresses before the wide Info
         self.table.setVisible(False)
         self.table.setToolTip("Double-click a packet to see its headers inside the DMVPN tunnel")
         self.table.cellDoubleClicked.connect(lambda *_: self.show_packet())
@@ -398,7 +398,8 @@ class CaptureTab(QWidget):
         client = self._client()
         where = self.target.name if self.target is not None else ""
         if row is None or s is None or client is None:
-            self._pop(None, settings, f"{where} · no packet selected: the biggest TCP segment the tunnel carries")
+            self._pop(None, settings, f"{where} · no packet selected: the biggest TCP segment the tunnel carries "
+                                      "(select a packet in the list for its real headers)")
             return
         self.status.setText("Reading the packet from CML…")
 
@@ -415,8 +416,10 @@ class CaptureTab(QWidget):
                                on_error=lambda e: self._notify(f"Could not read the packet: {e}", "warn"))
 
     def _pop(self, captured, settings, subtitle: str) -> None:
+        from .. import packet_anatomy as P
         from .packet_view import PacketDialog
-        dlg = PacketDialog(self.window() if self.window() is not self else None, captured, settings, subtitle)
+        ends = P.endpoints(self.target.ends) if self.target is not None else []
+        dlg = PacketDialog(self.window() if self.window() is not self else None, captured, settings, subtitle, ends)
         self._dialog = dlg                       # keep it alive while it is open (non-modal)
         dlg.show()
 
@@ -465,7 +468,7 @@ class CaptureTab(QWidget):
         self.table.begin(key=(s.node_key, s.proto.key, s.t0))
         for i, r in enumerate(s.rows):
             self.table.insertRow(i)
-            cells = (f"{r.t:8.3f}", C.proto_label(s.proto, r.protocol), r.info, r.source, r.destination, r.link)
+            cells = (f"{r.t:8.3f}", C.proto_label(s.proto, r.protocol), r.source, r.destination, r.info, r.link)
             for c, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 if c == 1 and hue != T.NEUTRAL:

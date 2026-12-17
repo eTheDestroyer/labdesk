@@ -203,8 +203,9 @@ def test_capture_tab_start_poll_stop(app, tmp_path, monkeypatch):
     assert tab.start_btn.text() == "Stop capture"
     tab._poll()
     assert tab.table.isVisible() or tab.table.rowCount() == 2
-    assert [tab.table.item(r, 2).text() for r in range(tab.table.rowCount())] == ["KEEPALIVE Message"] * 2
-    assert tab.table.horizontalHeaderItem(2).text() == "INFO"
+    assert [tab.table.item(r, 4).text() for r in range(tab.table.rowCount())] == ["KEEPALIVE Message"] * 2
+    assert tab.table.horizontalHeaderItem(4).text() == "INFO"
+    assert [tab.table.item(0, c).text() for c in (2, 3)] == ["1.1.1.1", "3.3.3.3"]     # source / destination
     assert tab.buttons["bgp"].isEnabled() and not tab.buttons["arp"].isEnabled()    # the running one stays lit
     assert "2 packets" in tab.status.text()
     tab._start_stop()                                       # Stop
