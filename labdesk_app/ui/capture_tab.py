@@ -126,24 +126,12 @@ class CaptureTab(QWidget):
         self.status = muted()
         v.addWidget(self.status)
 
-        self.empty = muted()
-        self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setMinimumHeight(64)
-        v.addWidget(self.empty)
-        self.table = make_table(["Time", "Proto", "Source", "Destination", "Info", "Link"])   # addresses before the wide Info
-        self.table.setVisible(False)
-        self.table.setToolTip("Double-click a packet to see its headers inside the DMVPN tunnel")
-        self.table.cellDoubleClicked.connect(lambda *_: self.show_packet())
-        if compact:
-            self.table.setMinimumHeight(260)
-        v.addWidget(self.table, 0 if compact else 1)
-
         bottom_w = QWidget()
-        bottom = FlowLayout(bottom_w, 0, 6, 6)          # wraps in the narrow cable card
-        self.pkt_btn = QPushButton(icons.icon("document-properties"), "Show packet")
-        self.pkt_btn.setToolTip("Pop up the selected packet as its headers (Ethernet | outer IP | GRE | inner IP | "
-                                "TCP | data) with ip mtu / adjust-mss checks. Nothing selected: the biggest "
-                                "packet the DMVPN tunnel lets through")
+        bottom = FlowLayout(bottom_w, 0, 6, 6)          # wraps in the narrow cable card; above the list, always seen
+        self.pkt_btn = QPushButton(icons.icon("document-properties"), "Show packet diagram")
+        self.pkt_btn.setToolTip("The selected packet drawn as its headers (Ethernet | outer IP | GRE | inner IP | "
+                                "TCP | data) - does it fit the tunnel? Nothing selected: the biggest packet the "
+                                "DMVPN tunnel lets through")
         self.pkt_btn.clicked.connect(self.show_packet)
         bottom.addWidget(self.pkt_btn)
         self.ws_btn = QPushButton(icons.icon("document-open"), "Open in Wireshark")
@@ -155,6 +143,23 @@ class CaptureTab(QWidget):
         bottom.addWidget(self.ws_btn)
         bottom.addWidget(self.save_btn)
         v.addWidget(bottom_w)
+        self.pkt_hint = muted()
+        self.pkt_hint.setText("Double-click a packet to see its diagram.")
+        self.pkt_hint.setVisible(False)
+        v.addWidget(self.pkt_hint)
+
+        self.empty = muted()
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setMinimumHeight(64)
+        v.addWidget(self.empty)
+        self.table = make_table(["Time", "Proto", "Source", "Destination", "Info", "Link"])   # addresses before the wide Info
+        self.table.setVisible(False)
+        self.table.setToolTip("Double-click a packet to see its headers inside the DMVPN tunnel")
+        self.table.cellDoubleClicked.connect(lambda *_: self.show_packet())
+        self.table.itemSelectionChanged.connect(self._follow_selection)
+        if compact:
+            self.table.setMinimumHeight(260)
+        v.addWidget(self.table, 0 if compact else 1)
 
         self.timer = QTimer(self)
         self.timer.setInterval(POLL_MS)
@@ -415,9 +420,20 @@ class CaptureTab(QWidget):
         self.win.runner.submit(s.frame, client, row, on_done=done,
                                on_error=lambda e: self._notify(f"Could not read the packet: {e}", "warn"))
 
+    def _follow_selection(self) -> None:
+        """While the diagram is open, clicking another packet in the list shows that one."""
+        dlg = getattr(self, "_dialog", None)
+        if dlg is not None and dlg.isVisible() and self._selected_row() is not None:
+            self.show_packet()
+
     def _pop(self, captured, settings, subtitle: str) -> None:
         from .. import packet_anatomy as P
         from .packet_view import PacketDialog
+        dlg = getattr(self, "_dialog", None)
+        if dlg is not None and dlg.isVisible() and captured is not None:
+            dlg.set_captured(captured)           # the open diagram switches to this packet
+            dlg.raise_()
+            return
         ends = P.endpoints(self.target.ends) if self.target is not None else []
         dlg = PacketDialog(self.window() if self.window() is not self else None, captured, settings, subtitle, ends)
         self._dialog = dlg                       # keep it alive while it is open (non-modal)
@@ -433,6 +449,7 @@ class CaptureTab(QWidget):
         if s is None:
             self.status.setText("")
             self.table.setVisible(False)
+            self.pkt_hint.setVisible(False)
             self.empty.setVisible(True)
             return
         now = time.time()
@@ -458,6 +475,7 @@ class CaptureTab(QWidget):
         self.status.setText(html.escape(head))
         show = bool(s.rows)
         self.table.setVisible(show)
+        self.pkt_hint.setVisible(show)
         self.empty.setVisible(not show)
         if not show:
             self.empty.setText(f"No {s.proto.title} packets yet." if s.running(now) else

@@ -374,6 +374,16 @@ class PacketDialog(QDialog):
         (self.b_this if captured is not None else self.b_full).setChecked(True)
         self.refresh()
 
+    def set_captured(self, captured: P.Anatomy) -> None:
+        """Show another captured packet in this window (the capture list's selection changed)."""
+        self.captured = captured
+        self.b_this.setEnabled(True)
+        self.b_this.setToolTip("")
+        if self.b_this.isChecked():
+            self.refresh()
+        else:
+            self.b_this.setChecked(True)             # buttonToggled -> refresh()
+
     def current(self) -> P.Anatomy:
         if self.b_this.isChecked() and self.captured is not None:
             return self.captured

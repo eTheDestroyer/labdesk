@@ -170,6 +170,45 @@ def test_capture_card_show_packet_reads_that_frame(app, tmp_path, monkeypatch):
     assert (s.mtu, s.mss) == (1400, 1360)
 
 
+def test_packet_diagram_button_is_above_the_list_and_follows_the_selection(app, tmp_path):
+    """The button used to sit under the packet list, off the bottom of the inspector; an open diagram
+    switches to the packet clicked in the list."""
+    from PySide6.QtCore import QSettings
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path))
+    from test_capture import FakeClient, SyncRunner, _data, _row
+
+    from labdesk_app.ui.capture_tab import CaptureTab
+    from labdesk_app.ui.inspector import _muted, _rich, _table
+    pk = {"L31": [dict(_row(i, 0.1 * i, "10.0.0.1", "10.0.0.2", "BGP", "UPDATE"), no=str(i)) for i in (1, 2, 3)]}
+    cl = FakeClient(pk)
+    cl.capture_pcap = lambda key: _pcap([_dmvpn_tcp(10), _dmvpn_tcp(500), _dmvpn_tcp(1360)])
+    win = SimpleNamespace(ctl=SimpleNamespace(client=cl), runner=SyncRunner(), notify=lambda *a: None)
+    tab = CaptureTab(win, (_table, _muted, _rich), compact=True)
+    tab.resize(380, 900)
+    tab.show()
+    lv = SimpleNamespace(key="cml:L31", a="cml:r3", b="cml:r1", label_a="Gi0/0", label_b="Gi0/1", state="STARTED")
+    tab.show_link(lv, _data())
+    tab.start("bgp")
+    tab._poll()
+    app.processEvents()
+    lay = tab.layout()
+    order = [lay.itemAt(i).widget() for i in range(lay.count())]
+    assert order.index(tab.pkt_btn.parentWidget()) < order.index(tab.table)
+    assert tab.pkt_btn.text() == "Show packet diagram" and tab.pkt_hint.isVisible()
+    tab.table.selectRow(0)
+    tab.show_packet()
+    dlg = tab._dialog
+    assert dlg.isVisible() and dlg.title.text() == "Packet #1 · BGP"
+    tab.table.selectRow(2)                                    # the open diagram follows the click
+    assert tab._dialog is dlg and dlg.title.text() == "Packet #3 · BGP" and dlg.current().tcp_data == 1360
+    dlg.b_full.setChecked(True)                               # on 'Biggest packet', a click goes back to the packet
+    tab.table.selectRow(1)
+    assert dlg.b_this.isChecked() and dlg.title.text() == "Packet #2 · BGP"
+    dlg.close()
+    tab.timer.stop()
+
+
 def test_endpoints_from_tunnel_config_and_show_dmvpn():
     from labdesk_app.facts import IfFact
     r3_cfg = ("interface GigabitEthernet0/1\n ip address 13.13.13.3 255.255.255.0\n!\ninterface Tunnel0\n"
