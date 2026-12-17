@@ -1035,6 +1035,10 @@ class MainWindow(QMainWindow):
         if data.lab_id != self.ctl.lab_id or self._closing:
             return
         self.apply_view(data)
+        plugged = self.ctl.pop_ports_plugged() if hasattr(self.ctl, "pop_ports_plugged") else []
+        if plugged:
+            self.log(f"plugged in {', '.join(plugged)}: CML had left the port switched off under a live cable "
+                     "(the router saw no carrier)", "ok", tag="LINK")
         seeded = self.ctl.pop_first_login_seeded() if hasattr(self.ctl, "pop_first_login_seeded") else []
         if seeded:
             self.log(f"first login saved for {', '.join(seeded)} (device-creds, mode 0600; hover a device to "

@@ -519,6 +519,30 @@ def plug_in_live(client, lab_id: str, link: dict, ends: list[tuple[dict, dict]])
     return failed
 
 
+def unplugged_ports(nodes: list[dict], links: list[dict], ifaces: list[dict]) -> list[tuple[dict, dict]]:
+    """(node, interface) for every port that sits STOPPED under a STARTED cable while its own node is BOOTED
+    and the node at the other end is running.  CML leaves such a port down when the cable was made after the
+    node booted (CML web UI, an older LabDesk, a node started before it was cabled...): the cable looks up but
+    the router sees no carrier, so 'no shutdown' just answers 'changed state to down'."""
+    by_node = {n.get("id"): n for n in nodes}
+    by_if = {i.get("id"): i for i in ifaces}
+    out = []
+    for l in links:
+        if l.get("state") != "STARTED":
+            continue                      # a stopped cable is on purpose (cable pulled)
+        ends = [by_if.get(l.get("interface_a")), by_if.get(l.get("interface_b"))]
+        if not all(ends):
+            continue
+        owners = [by_node.get(l.get("node_a") or ends[0].get("node")),
+                  by_node.get(l.get("node_b") or ends[1].get("node"))]
+        if not all(owners) or not all(o.get("state") in ACTIVE_STATES for o in owners):
+            continue
+        for node, iface in zip(owners, ends):
+            if node.get("state") == "BOOTED" and iface.get("state") == "STOPPED":
+                out.append((node, iface))
+    return out
+
+
 # LinkConditionConfiguration (CML 2.10 OpenAPI, additionalProperties: false)
 LINK_CONDITION_LIMITS: dict[str, tuple[type, float, float]] = {
     "bandwidth": (int, 0, 10_000_000),      # kbps

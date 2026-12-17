@@ -17,7 +17,7 @@ from . import cloud, config, kvm, launchers, validate
 from .catalog import BY_KEY, NON_COUNTING_DEFS, DeviceType, default_config, next_label, type_for_cml_node
 from .cml_api import (ACTIVE_STATES, CMLClient, CMLError, NodeLockedError, Snapshot, node_needs_wipe_for_new_link,
                       plug_in_live,
-                      short_ifname)
+                      short_ifname, unplugged_ports)
 
 
 @dataclass
@@ -141,6 +141,8 @@ class LabController:
         self._first_login_seen: set[tuple] = set()
         self._kvm_ip_cache: dict[str, str] = {}   # host-KVM mgmt IPs found by virsh (live collector target)
         self.first_login_seeded: list[str] = []  # labels seeded since the UI last asked (pop_first_login_seeded)
+        self.ports_plugged: list[str] = []       # "R4 Gi0/0" started by _plug_ports since the UI last asked
+        self._plug_tried: dict[str, float] = {}  # iface id -> monotonic time of the last start attempt
         self.telemetry = None
         if telemetry:
             from .telemetry import TelemetryEngine
@@ -281,6 +283,7 @@ class LabController:
     def poll(self) -> LabView:
         lab_id = self._lab()
         snap, full = self._fetch(lab_id)
+        self._plug_ports(lab_id, snap)
         nodes_by_id = {n["id"]: n for n in snap.nodes}
         self._last_nodes = nodes_by_id
         if_by_id = {i["id"]: i for i in snap.interfaces}
@@ -397,6 +400,27 @@ class LabController:
     def pop_first_login_seeded(self) -> list[str]:
         out, self.first_login_seeded = self.first_login_seeded, []
         return out
+
+    def pop_ports_plugged(self) -> list[str]:
+        out, self.ports_plugged = self.ports_plugged, []
+        return out
+
+    def _plug_ports(self, lab_id: str, snap: Snapshot) -> None:
+        """Self-heal: start any port CML left STOPPED under a live cable (see cml_api.unplugged_ports).
+        Each port is tried at most once a minute so a refused start never hammers the controller."""
+        now = time.monotonic()
+        for node, iface in unplugged_ports(snap.nodes, snap.links, snap.interfaces):
+            iid = iface.get("id")
+            if not iid or now - self._plug_tried.get(iid, -1e9) < 60.0:
+                continue
+            self._plug_tried[iid] = now
+            try:
+                self.client.start_interface(lab_id, iid)
+            except CMLError:
+                continue
+            iface["state"] = "STARTED"
+            self._force_full = True
+            self.ports_plugged.append(f"{node.get('label', '?')} {short_ifname(iface.get('label', ''))}")
 
     # ---------------------------------------------------------------- nodes
     def existing_labels(self) -> set[str]:

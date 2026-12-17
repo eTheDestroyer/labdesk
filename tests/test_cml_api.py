@@ -254,3 +254,51 @@ def test_add_link_asks_for_a_wipe_only_when_the_port_will_not_start(tmp_path, mo
     assert res.needs_restart == [] and "R3 Gi0/1 <-> R4 Gi0/0" in res.text
     st.refuse = True
     assert c.add_link("cml:r3", "cml:r4").needs_restart == [("cml:r3", "R3")]
+
+
+def test_poll_plugs_in_a_port_cml_left_off_under_a_live_cable(tmp_path, monkeypatch):
+    """Juniper Lab, 17 Dec: SW1/R4 cabled after boot -> links STARTED but R4 Gi0/0, SW1 Gi0/0-2 and R1 Gi0/2
+    STOPPED; R4 'no shutdown' answered 'changed state to down'.  The poll now starts such ports itself, once a
+    minute at most, and leaves a pulled cable (link STOPPED) and a node that is still booting alone."""
+    from labdesk_app import config
+    from labdesk_app.cml_api import Snapshot, unplugged_ports
+    from labdesk_app.controller import LabController
+
+    def lab(link_state="STARTED", sw_state="BOOTED"):
+        nodes = [{"id": "r4", "label": "R4", "state": "BOOTED", "node_definition": "iosv", "x": 0, "y": 0},
+                 {"id": "sw", "label": "SW1", "state": sw_state, "node_definition": "iosvl2", "x": 0, "y": 0}]
+        ifaces = [{"id": "i-r4", "node": "r4", "label": "GigabitEthernet0/0", "state": "STOPPED"},
+                  {"id": "i-sw", "node": "sw", "label": "GigabitEthernet0/1", "state": "STOPPED"}]
+        links = [{"id": "k1", "state": link_state, "interface_a": "i-r4", "interface_b": "i-sw",
+                  "node_a": "r4", "node_b": "sw"}]
+        return nodes, links, ifaces
+
+    assert [(n["label"], i["id"]) for n, i in unplugged_ports(*lab())] == [("R4", "i-r4"), ("SW1", "i-sw")]
+    assert unplugged_ports(*lab(link_state="STOPPED")) == []
+    assert unplugged_ports(*lab(sw_state="DEFINED_ON_CORE")) == []
+    assert [i["id"] for _, i in unplugged_ports(*lab(sw_state="STARTED"))] == ["i-r4"]   # SW1 still booting
+
+    class Stub:
+        def __init__(self):
+            self.started = []
+
+        def snapshot(self, lab_id, with_total=True):
+            n, l, i = lab()
+            for x in i:
+                if x["id"] in self.started:
+                    x["state"] = "STARTED"
+            return Snapshot({"lab_title": "J", "state": "STARTED"}, n, l, i, 2)
+
+        def start_interface(self, lab_id, iid):
+            self.started.append(iid)
+
+    monkeypatch.setattr(config, "STATE_FILE", tmp_path / "state.json")
+    st = Stub()
+    c = LabController(st, config.State(tmp_path / "state.json"), telemetry=False)
+    c.lab_id, c.first_login_backfill = "L", False
+    c.poll()
+    assert st.started == ["i-r4", "i-sw"]
+    assert c.pop_ports_plugged() == ["R4 Gi0/0", "SW1 Gi0/1"] and c.pop_ports_plugged() == []
+    c._force_full = True
+    c.poll()
+    assert st.started == ["i-r4", "i-sw"]                     # now STARTED: nothing more to do
