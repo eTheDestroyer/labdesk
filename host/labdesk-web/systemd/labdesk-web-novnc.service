@@ -1,0 +1,10 @@
+[Unit]
+Description=LabDesk web: browser client on 127.0.0.1:6080 (noVNC + websockify, password-protected)
+PartOf=labdesk-web.target
+After=labdesk-web-vnc.service
+
+[Service]
+ExecStart=/bin/sh -c 'exec /usr/bin/websockify --web /usr/share/novnc --auth-plugin BasicHTTPAuth \
+    --auth-source "$(cat "$1")" --web-auth 127.0.0.1:6080 127.0.0.1:5905' sh %E/labdesk-web/web-auth
+Restart=always
+RestartSec=3

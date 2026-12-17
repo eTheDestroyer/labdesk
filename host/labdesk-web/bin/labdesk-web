@@ -1,0 +1,37 @@
+#!/bin/bash
+# labdesk-web: LabDesk in a browser (one LabDesk, running in a virtual screen, reachable from anywhere).
+#   labdesk-web status      what runs, the local and the internet address
+#   labdesk-web url         the internet address (Cloudflare quick tunnel - it changes when the tunnel restarts)
+#   labdesk-web password    the browser login and the VNC password
+#   labdesk-web open        open the web view on this PC
+#   labdesk-web start|stop|restart   the whole web session (screen, LabDesk, web page, tunnel)
+#   labdesk-web new-url     restart only the tunnel: a new internet address, the old one stops working
+set -eu
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/labdesk-web
+UNITS="labdesk-web-vnc labdesk-web-wm labdesk-web-app labdesk-web-novnc labdesk-web-tunnel"
+LOCAL="http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=remote&reconnect=1"
+
+url() {
+    journalctl --user -u labdesk-web-tunnel --since "$(systemctl --user show -p ActiveEnterTimestamp --value \
+        labdesk-web-tunnel)" -o cat 2>/dev/null | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | tail -n1
+}
+
+case "${1:-status}" in
+    status)
+        for u in $UNITS; do printf '%-20s %s\n' "$u" "$(systemctl --user is-active "$u" || true)"; done
+        echo "this PC:   $LOCAL"
+        u=$(url || true)
+        echo "internet:  ${u:-(no tunnel address yet - try again in a few seconds)}${u:+/vnc.html?autoconnect=1&resize=remote&reconnect=1}"
+        ;;
+    url)
+        u=$(url || true); [ -n "$u" ] || { echo "no tunnel address yet" >&2; exit 1; }
+        echo "$u/vnc.html?autoconnect=1&resize=remote&reconnect=1"
+        ;;
+    password) cat "$CONF/credentials" ;;
+    open) exec xdg-open "$LOCAL" ;;
+    start) systemctl --user start labdesk-web.target ;;
+    stop) systemctl --user stop labdesk-web.target $UNITS ;;
+    restart) systemctl --user stop labdesk-web.target $UNITS; systemctl --user start labdesk-web.target ;;
+    new-url) systemctl --user restart labdesk-web-tunnel; sleep 6; "$0" url ;;
+    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

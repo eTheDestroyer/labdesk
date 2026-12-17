@@ -1,0 +1,13 @@
+[Unit]
+Description=LabDesk web: the one LabDesk, running on the virtual screen :5
+PartOf=labdesk-web.target
+BindsTo=labdesk-web-vnc.service
+After=labdesk-web-vnc.service labdesk-web-wm.service
+
+[Service]
+Environment=DISPLAY=:5 QT_QPA_PLATFORM=xcb LABDESK_WEB_SESSION=1
+UnsetEnvironment=WAYLAND_DISPLAY
+ExecStart=@LABDESK@/labdesk
+# closing LabDesk in the browser just brings it back
+Restart=always
+RestartSec=3

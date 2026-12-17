@@ -1,0 +1,12 @@
+[Unit]
+Description=LabDesk web: window manager on :5 (openbox)
+PartOf=labdesk-web.target
+BindsTo=labdesk-web-vnc.service
+After=labdesk-web-vnc.service
+
+[Service]
+Environment=DISPLAY=:5
+UnsetEnvironment=WAYLAND_DISPLAY
+ExecStart=/usr/bin/openbox --config-file %E/labdesk-web/openbox-rc.xml
+Restart=always
+RestartSec=2

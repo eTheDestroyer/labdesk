@@ -1,0 +1,6 @@
+[Unit]
+Description=LabDesk in a browser (virtual screen + LabDesk + noVNC + Cloudflare quick tunnel)
+Wants=labdesk-web-vnc.service labdesk-web-wm.service labdesk-web-app.service labdesk-web-novnc.service labdesk-web-tunnel.service
+
+[Install]
+WantedBy=default.target

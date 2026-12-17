@@ -1,0 +1,9 @@
+[Unit]
+Description=LabDesk web: https address from anywhere (Cloudflare quick tunnel -> 127.0.0.1:6080)
+PartOf=labdesk-web.target
+After=labdesk-web-novnc.service network-online.target
+
+[Service]
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080
+Restart=always
+RestartSec=10

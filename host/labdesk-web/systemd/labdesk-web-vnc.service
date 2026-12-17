@@ -1,0 +1,10 @@
+[Unit]
+Description=LabDesk web: virtual screen :5 (Xvnc, VNC on 127.0.0.1:5905 only)
+PartOf=labdesk-web.target
+
+[Service]
+ExecStart=/usr/bin/Xvnc :5 -localhost -rfbport 5905 -nolisten tcp -geometry 1600x900 -depth 24 \
+    -SecurityTypes VncAuth -rfbauth %E/labdesk-web/vncpasswd -AlwaysShared -desktop LabDesk
+ExecStartPost=/bin/sh -c 'for i in $(seq 50); do [ -S /tmp/.X11-unix/X5 ] && exit 0; sleep 0.2; done; exit 1'
+Restart=on-failure
+RestartSec=3

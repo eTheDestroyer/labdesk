@@ -2,4 +2,10 @@
 # LabDesk launcher: runs the app with its own virtualenv.
 HERE="$(dirname "$(readlink -f "$0")")"
 cd "$HERE" || exit 1
+# LabDesk in a browser (host/labdesk-web) is running: that is THE LabDesk - open its web view instead of a
+# second copy (two copies see each other's console probes as open consoles and both pause: links go grey).
+if [ -z "$LABDESK_WEB_SESSION" ] && command -v systemctl >/dev/null \
+        && systemctl --user -q is-active labdesk-web-app.service 2>/dev/null; then
+    exec xdg-open "http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=remote&reconnect=1"
+fi
 exec "$HERE/.venv/bin/python" -m labdesk_app "$@"

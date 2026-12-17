@@ -88,7 +88,10 @@ def main(argv=None) -> int:
 
     from .ui.main_window import MainWindow
     win = MainWindow()
-    win.show()
+    if os.environ.get("LABDESK_WEB_SESSION"):
+        win.showMaximized()                    # the browser view (host/labdesk-web): fill the virtual screen
+    else:
+        win.show()
     _smoke_exit(app, win)
     if args.lab_id:
         win.open_lab_id(args.lab_id)
