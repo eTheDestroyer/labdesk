@@ -2519,6 +2519,7 @@ class MainWindow(QMainWindow):
                     lambda: self.pull_cable(key))
             m.addAction(icons.icon("activity"), "Send a test packet across (animation)").triggered.connect(
                 lambda: self.animate_link(key))
+            self._capture_menu(m, key, lv)
             if li is not None and lv is not None and lv.bundle:
                 m.addSeparator()
                 bd = self._bundle(lv.bundle)
@@ -2591,6 +2592,34 @@ class MainWindow(QMainWindow):
         return sorted(sel if len(sel) > 1 and key in sel else free,
                       key=lambda k: (self.scene.links[k].label_a if self.scene.links[k].a.key == li.a.key
                                      else self.scene.links[k].label_b))
+
+    def _capture_menu(self, m: QMenu, key: str, lv) -> None:
+        """Cable ▸ Capture packets ▸ <protocol>: the protocols, marked when a router at either end runs them."""
+        from .. import capture as C
+        nodes = {n.key: n for n in (self.view_data.nodes if self.view_data else [])}
+        ends = [(nodes[k].label, nodes[k].tele) for k in ((lv.a, lv.b) if lv is not None else ()) if k in nodes]
+        cap = m.addMenu(icons.icon("media-playback-start"), "Capture packets")
+        live = lv is not None and str(lv.state) in ("STARTED", "up")
+        for p in C.PROTOCOLS:
+            st, why = C.in_use_any(p, ends)
+            a = cap.addAction(p.title + ("   ● in use" if st == "yes" else ""))
+            a.setToolTip(why)
+            a.setEnabled(live)
+            a.triggered.connect(lambda _=False, k=p.key: self.capture_on_link(key, k))
+        cap.setToolTipsVisible(True)
+        if not live:
+            cap.setTitle("Capture packets (start the cable first)")
+
+    def capture_on_link(self, key: str, proto_key: str) -> None:
+        """Select the cable, show its 'Capture packets' card and start a capture of ``proto_key`` on it."""
+        li = self.scene.links.get(key)
+        if li is None:
+            return
+        self.scene.clearSelection()
+        li.setSelected(True)
+        self.update_inspector()
+        if not self.inspector.capture_tab.start(proto_key):
+            self.notify("A capture is already running on this cable (Stop it first)", "info", 4000)
 
     def select_bundle(self, key: str) -> None:
         it = self.scene.bundles.get(key)

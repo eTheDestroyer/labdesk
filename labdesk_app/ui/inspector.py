@@ -64,8 +64,8 @@ NODE_TONE = {"BOOTED": ("up", "booted"), "running": ("up", "booted"), "STARTED":
 
 # tab indices (stable: pages are hidden, never removed)
 (TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC,
- TAB_CONFIG, TAB_CAPTURE) = range(11)
-KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG, TAB_CAPTURE},
+ TAB_CONFIG) = range(10)
+KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG},
              "switch": {TAB_OVERVIEW, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC, TAB_CONFIG},
              "host": {TAB_OVERVIEW, TAB_CONFIG},
              "cloud": {TAB_OVERVIEW}}
@@ -396,7 +396,6 @@ class Inspector(QWidget):
         self._build_protocols()
         self._build_switch_tabs()
         self._build_config()
-        self._build_capture()
         self._router_tabs = [self.tabs.widget(i) for i in (1, 2, 3)]
         self.tabs.currentChanged.connect(self._tab_changed)
         self.stack.addWidget(self.node_page)
@@ -792,12 +791,6 @@ class Inspector(QWidget):
         self.proto_v.addStretch(1)
         self.tabs.addTab(_scroll(w), "Protocols")
 
-    def _build_capture(self):
-        """Per-protocol packet capture on the router's CML links (ui/capture_tab.py)."""
-        from .capture_tab import CaptureTab
-        self.capture_tab = CaptureTab(self.win, (_table, _muted, _rich))
-        self.tabs.addTab(self.capture_tab, "Capture")
-
     def _build_switch_tabs(self):
         """Managed switch: VLANs | Ports | STP | MAC (hidden for other kinds)."""
         # VLANs
@@ -908,6 +901,12 @@ class Inspector(QWidget):
         v.addWidget(self.lk_status)
         self.lk_ends = _Ends()
         v.addWidget(self.lk_ends)
+        # packet capture on this cable (ui/capture_tab.py): pick a protocol, Start, read it or open Wireshark
+        from .capture_tab import CaptureTab
+        self.lk_capture = Card("Capture packets")
+        self.capture_tab = CaptureTab(self.win, (_table, _muted, _rich), compact=True)
+        self.lk_capture.v.addWidget(self.capture_tab)
+        v.addWidget(self.lk_capture)
         self.lk_sides = Card("Addressing")
         self.lk_sides_body = _rich()
         self.lk_sides.v.addWidget(self.lk_sides_body)
@@ -1132,7 +1131,6 @@ class Inspector(QWidget):
         self._fill_overview(nv, data)
         self._fill_facts(nv, data)
         if kind == "router":
-            self.capture_tab.show_node(nv, data)
             self.if_empty.setVisible(not has_facts)
             self.if_table.setVisible(has_facts)
             if has_facts:
@@ -1304,6 +1302,9 @@ class Inspector(QWidget):
         self.cond_clear.setEnabled(cml and cond is not None and cond.enabled)
         self.pull_btn.setEnabled(cml and not pulled and lv.state == "STARTED")
         self.restore_btn.setEnabled(cml and (pulled or lv.state == "STOPPED"))
+        self.lk_capture.setVisible(cml)
+        if cml:
+            self.capture_tab.show_link(lv, data)
         self.stack.setCurrentIndex(2)
 
     # ----------------------------------------------------------------- node tabs

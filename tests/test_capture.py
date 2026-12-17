@@ -223,3 +223,47 @@ def test_capture_tab_start_poll_stop(app, tmp_path, monkeypatch):
     stopped = SimpleNamespace(key="cml:r2", label="R2", state="STOPPED", tele=None)
     tab.show_node(stopped, _data())
     assert not tab.start_btn.isEnabled()
+
+
+def test_cable_links_one_cml_cable_only():
+    assert [(c.link_id, c.label) for c in C.cable_links(_data(), "cml:L31")] == [("L31", "R3 Gi0/0 → R1 Gi0/1")]
+    assert C.cable_links(_data(), "kvm:0") == [] and C.cable_links(_data(), "cml:gone") == []
+
+
+def test_in_use_any_is_yes_when_either_end_runs_it():
+    r1, r3 = _nt(bgp={"local_as": 65000}), _nt(config_text="hostname R3\n")
+    st, why = C.in_use_any(C.BY_KEY["bgp"], [("R1", r1), ("R3", r3)])
+    assert st == "yes" and why.startswith("R1:")
+    assert C.in_use_any(C.BY_KEY["eigrp"], [("R1", r1), ("R3", r3)])[0] == "unknown"   # R1's config not read
+    assert C.in_use_any(C.BY_KEY["eigrp"], [("R3", r3)])[0] == "no"
+
+
+def test_cable_card_captures_on_that_cable_only(app, tmp_path):
+    from PySide6.QtCore import QSettings
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path))
+    from labdesk_app.ui.capture_tab import CaptureTab
+    from labdesk_app.ui.inspector import _muted, _rich, _table
+
+    pk = {"L31": [_row(1, 0.1, "1.1.1.1", "3.3.3.3", "BGP", "KEEPALIVE Message"),
+                  _row(2, 0.3, "2.2.2.2", "3.3.3.3", "BGP", "KEEPALIVE Message")]}      # transit is kept on a cable
+    cl = FakeClient(pk)
+    win = SimpleNamespace(ctl=SimpleNamespace(client=cl), runner=SyncRunner(), notify=lambda *a: None)
+    tab = CaptureTab(win, (_table, _muted, _rich), compact=True)
+    data = _data()
+    data.nodes[0].tele = _nt(bgp={"local_as": 65000})
+    data.nodes[2].tele = _nt(config_text="router eigrp 10\n")
+    lv = SimpleNamespace(key="cml:L31", a="cml:r3", b="cml:r1", label_a="Gi0/0", label_b="Gi0/1", state="STARTED")
+    tab.show_link(lv, data)
+    assert "R3 Gi0/0 ↔ R1 Gi0/1" in tab.use_line.text()
+    assert tab.buttons["bgp"].text() == "BGP ●" and tab.buttons["eigrp"].text() == "EIGRP ●"
+    assert tab.buttons["nhrp"].text() == "NHRP" and "this cable" in tab.empty.text()
+    assert tab.start("bgp")
+    assert [c[:2] for c in cl.calls] == [("start", "L31")]
+    tab._poll()
+    assert tab.table.rowCount() == 2 and tab.table.isColumnHidden(5)
+    assert not tab.start("arp")                                  # one capture at a time on a cable
+    stopped = SimpleNamespace(key="cml:L12", a="cml:r1", b="cml:r2", label_a="Gi0/0", label_b="Gi0/0",
+                              state="STOPPED")
+    tab.show_link(stopped, data)
+    assert not tab.start_btn.isEnabled() and "cable first" in tab.start_btn.toolTip()

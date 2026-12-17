@@ -1,9 +1,10 @@
-"""Per-protocol packet captures for one router (Inspector ▸ Capture).
+"""Per-protocol packet captures on a cable (Inspector ▸ cable ▸ Capture packets) or a whole router.
 
 CML captures traffic on a *link*, server side, with a Berkeley packet filter (max 128 chars) and serves a
 decoded packet list (/pcap/{key}/packets) plus the raw .pcap - both still readable after the capture ends.
-A router capture = the same protocol filter started on every CML link of that router; the rows are merged
-and trimmed to what concerns the protocol on that router:
+A cable capture runs the protocol filter on that one CML link and shows everything of that protocol on it.
+A router capture = the same filter started on every CML link of that router; the rows are merged and
+trimmed to what concerns the protocol on that router:
 
     ARP    arp                                   every ARP on the router's segments
     BGP    tcp port 179  + IPv4-in-GRE           only sessions this router is an end of (transit is dropped)
@@ -52,14 +53,14 @@ IN_GRE = "(ip proto 47 and ip[22:2] = 0x0800)"
 
 PROTOCOLS: list[CaptureProto] = [
     CaptureProto("arp", "ARP", "arp",
-                 "Who-has / is-at on this router's segments: who resolves which IP to which MAC.",
+                 "Who-has / is-at: who resolves which IP to which MAC on the segment.",
                  frozenset({"ARP"})),
     CaptureProto("bgp", "BGP", f"tcp port 179 or {IN_GRE}",
-                 "This router's BGP sessions: TCP set-up, OPEN, KEEPALIVE, UPDATE, NOTIFICATION "
+                 "BGP sessions: TCP set-up, OPEN, KEEPALIVE, UPDATE, NOTIFICATION "
                  "(also when the session runs over a GRE / DMVPN tunnel).",
                  frozenset({"BGP", "TCP"}), own_only=True, tcp_port=179),
     CaptureProto("eigrp", "EIGRP", f"ip proto 88 or {IN_GRE}",
-                 "EIGRP Hello / Update / Query / Reply / Ack on this router's links (224.0.0.10), "
+                 "EIGRP Hello / Update / Query / Reply / Ack (224.0.0.10), "
                  "also inside GRE / DMVPN tunnels.",
                  frozenset({"EIGRP"}), multicast=frozenset({"224.0.0.10"})),
     CaptureProto("nhrp", "NHRP", "ip proto 47 and ip[22:2] = 0x2001",
@@ -168,6 +169,30 @@ def router_links(data, node_key: str) -> list[CapLink]:
         out.append(CapLink(lv.key.split(":", 1)[1], local or "", f"{labels.get(other, other)} {other_if}".strip()))
     out.sort(key=lambda c: c.local_if)
     return out
+
+
+def cable_links(data, link_key: str) -> list[CapLink]:
+    """One CML cable as a capture target ('R1 Gi0/1 → R3 Gi0/0'); [] for a host-KVM link (CML cannot
+    capture it) or a cable that is no longer in the lab."""
+    if not str(link_key).startswith("cml:"):
+        return []
+    labels = {n.key: n.label for n in getattr(data, "nodes", None) or []}
+    for lv in getattr(data, "links", None) or []:
+        if lv.key == link_key:
+            a = f"{labels.get(lv.a, lv.a)} {lv.label_a or ''}".strip()
+            b = f"{labels.get(lv.b, lv.b)} {lv.label_b or ''}".strip()
+            return [CapLink(link_key.split(":", 1)[1], a, b)]
+    return []
+
+
+def in_use_any(proto: CaptureProto, ends: list[tuple[str, object]]) -> tuple[str, str]:
+    """``in_use`` over the routers at the ends of a cable: 'yes' when either end runs ``proto``."""
+    res = [(label, *in_use(proto, nt)) for label, nt in ends]
+    for want in ("yes", "unknown", "no"):
+        hit = [(label, why) for label, st, why in res if st == want]
+        if hit:
+            return want, "; ".join(f"{label}: {why}" for label, why in hit)
+    return "unknown", "no router at either end"
 
 
 # ------------------------------------------------------------------------------------------ session
