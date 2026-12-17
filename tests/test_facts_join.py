@@ -221,3 +221,29 @@ def test_addressing_mismatch(topo):
                                       ("R3", "show ip ospf interface brief"): obr})
     lf = join(topo, f).links[link_by_labels(topo, "R1", "GigabitEthernet0/2", "R3", "GigabitEthernet0/0")]
     assert lf.addressing_mismatch
+
+
+def test_console_open_keeps_the_last_state_not_grey(topo):
+    """A router whose console the user has open is not probed (D10); its links keep the last state read
+    instead of going grey 'state unknown' once that read is older than FRESH_S."""
+    from labdesk_app.facts import NodeFacts
+    lab = by_label(topo)
+    f = router_facts(topo)
+    r1 = lab["R1"]
+    f[r1] = router_facts(topo, ts=NOW - 300)[r1]                      # read before the console opened
+    lk = link_by_labels(topo, "R1", "GigabitEthernet0/2", "R3", "GigabitEthernet0/0")
+    l = topo.links[lk]
+    assert link_status(l, topo, f, {}, NOW, 30)[0].kind == LinkKind.UNKNOWN           # not held: grey, as before
+    st = link_status(l, topo, f, {}, NOW, 30, held=frozenset({r1}))[0]
+    assert st.kind == LinkKind.UP and "R1 is not read while its console is open" in st.plain_text
+    # the router said 'administratively down' in that console after the last read: red, not green
+    f[r1].side_overrides["gigabitethernet0/2"] = (LinkSide.ADMIN_DOWN, NOW - 5)
+    st = link_status(l, topo, f, {}, NOW, 30, held=frozenset({r1}))[0]
+    assert st.kind == LinkKind.ADMIN_DOWN and st.text == "R1 Gi0/2 shut"
+    # a read newer than the message wins (the console closed and R1 was read again)
+    f[r1].side_overrides["gigabitethernet0/2"] = (LinkSide.ADMIN_DOWN, NOW - 400)
+    assert link_status(l, topo, f, {}, NOW, 30, held=frozenset({r1}))[0].kind == LinkKind.UP
+    # nothing ever read from R1: R3's fresh side and CML decide
+    f[r1] = NodeFacts(r1, "R1", "cisco")
+    assert link_status(l, topo, f, {}, NOW, 30, held=frozenset({r1}))[0].kind == LinkKind.UP
+    assert join(topo, f).links[lk].status.kind == LinkKind.UNKNOWN

@@ -42,7 +42,7 @@ from .catalog import BY_KEY, type_for_cml_node
 from .cml_api import CMLError
 from .facts import (DOWN_KINDS, EC_CMDS, L2_CMDS, MANAGED_SWITCH_DEFS, ROLE_WORDS, STP_MODE_LABELS, AddrInfo, CollectorState,
                     ConfigFacts, DefaultPath, DefaultRoute, Fact, FhrpGroup, Health, IfFact, JoinResult, LinkFacts,
-                    LinkKind, NodeFacts, NodeRole, PathState, PortMode, PortState, Proto, Segment, StpVlanInfo,
+                    LinkKind, LinkSide, NodeFacts, NodeRole, PathState, PortMode, PortState, Proto, Segment, StpVlanInfo,
                     SubnetState, TopoLink, TopoNode, Topology, VlanInfo, apply_addr_cmd, effective_addrs,
                     ios_facts_update, join_facts, l2_facts_update, node_summary, root_names, subnet_changes,
                     switch_is_l3, topo_role, ec_facts_update, junos_facts_update, Bundle, EcState)  # noqa: F401
@@ -1360,11 +1360,19 @@ class TelemetryEngine:
                 k = iface_key(c.iface)
                 base = effective_addrs(nf).get(k)
                 nf.addr_overrides[k] = apply_addr_cmd(base, c.op, c.ip, c.prefixlen, c.src, ts=now, source="console")
+            for msg in res.links:                          # %LINK / %LINEPROTO: the port changed (cable colour)
+                k = iface_key(msg.iface)
+                ov = nf.side_overrides.get(k)
+                if ov is not None and nf.ifaces is not None and ov[1] < nf.ifaces.ts:
+                    ov = None                              # a newer read replaced it
+                f = nf.iface(msg.iface)
+                cur = ov[0].value if ov is not None else (f.side.value if f is not None else None)
+                nf.side_overrides[k] = (LinkSide(P_TAP.fold_side(cur, msg)), now)
             if res.config_done and nk in self.sched and not self._paused(nk):
                 self._kick([nk])
         if cmds:
             self._addr_events(nk, n.label)
-        return bool(cmds)
+        return bool(cmds or res.links)
 
     def refresh(self, node_keys: list[str] | None = None) -> ActionResult:
         """Toolbar Refresh: read the given (default: all) routers / managed switches now.  Nodes whose
@@ -1795,7 +1803,9 @@ class TelemetryEngine:
         with self._lock:
             facts = dict(self.facts)
             topo = self._live_kvm_names(topo, facts)
-            join = join_facts(topo, facts, self.link_history, now, FRESH_S, self.verified_internet, VERIFY_TTL_S)
+            held = frozenset(nk for nk in topo.nodes if self._paused(nk))
+            join = join_facts(topo, facts, self.link_history, now, FRESH_S, self.verified_internet, VERIFY_TTL_S,
+                              held)
             nodes = {nk: self._node_view(nk, n, topo, facts, join, now) for nk, n in topo.nodes.items()}
             self._link_events(topo, join, now)
             self._path_events(topo, join, now)

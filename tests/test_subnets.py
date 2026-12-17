@@ -15,6 +15,7 @@ from labdesk_app.facts import (AddrInfo, Fact, NodeFacts, SubnetState, addr_from
                                dhcp_net, effective_addrs, host_part, ios_facts_update, l2_facts_update, short_net,
                                subnet_changes)
 from labdesk_app.parsers import console_tap as tap
+from labdesk_app.parsers.common import iface_key, short_iface
 from labdesk_app.parsers.ios import IP_ADDR_CMD, parse_ip_interface_addrs
 from labdesk_app.telemetry import IOS_PARSERS, SW_FAST, SW_SLOW, IOS_FAST, IOS_SLOW
 from labdesk_app.ui.scene_model import place_stacks
@@ -409,6 +410,53 @@ def test_engine_tap_override_event_and_dedupe():
     eng.shutdown()
 
 
+def test_engine_link_stays_coloured_while_console_open_and_follows_shutdown():
+    """R1's console is open in LabDesk: R1 is not probed, its cable keeps the last state (green, not grey),
+    and 'shutdown' typed in that console turns it red from the router's own %LINK message."""
+    from labdesk_app.facts import Fact, IfFact, LinkKind, NodeRole, TopoLink, TopoNode, Topology
+    from labdesk_app.telemetry import FRESH_S, TelemetryEngine
+    topo = Topology("STARTED", {
+        "cml:r1": TopoNode("cml:r1", "R1", NodeRole.ROUTER, "cisco", "BOOTED", "iosv"),
+        "cml:r3": TopoNode("cml:r3", "R3", NodeRole.ROUTER, "cisco", "BOOTED", "iosv")},
+        {"cml:l1": TopoLink("cml:l1", "cml:r1", "cml:r3", "GigabitEthernet0/2", "GigabitEthernet0/0", "STARTED")})
+    cl = _TapClient()
+    t = [1000.0]
+    eng = TelemetryEngine(cl, now=lambda: t[0], console_scan=lambda ex: {"u-r1"}, autostart=False)
+    eng.lab_id, eng.topo = "lab", topo
+    eng.console_uuid = {"cml:r1": "u-r1", "cml:r3": "u-r3"}
+    eng.console_open = {"u-r1"}
+
+    def up(nk, lbl, name, ts):
+        nf = eng.facts.setdefault(nk, NodeFacts(nk, lbl))
+        nf.ifaces = Fact({iface_key(name): IfFact(name, short_iface(name), phys="up", oper="up")}, ts)
+
+    up("cml:r1", "R1", "GigabitEthernet0/2", 900.0)                  # read before the console opened
+    up("cml:r3", "R3", "GigabitEthernet0/0", 990.0)
+    t[0] = 900.0 + FRESH_S + 100
+    up("cml:r3", "R3", "GigabitEthernet0/0", t[0] - 5)                # R3 is still probed
+    lf = eng._build_view(topo, t[0]).links["cml:l1"]
+    assert lf.status.kind == LinkKind.UP and "console is open" in lf.status.plain_text
+    assert eng.tap_once("cml:r1") is False                           # priming
+    cl.lines += ["|0000000200|R1#conf t", "|0000000300|R1(config)#int gi0/2", "|0000000400|R1(config-if)#shut",
+                 "|0000000500|R1(config-if)#",
+                 "|0000000900|*Dec 17 12:50:01.000: %LINK-5-CHANGED: Interface GigabitEthernet0/2, changed state to "
+                 "administratively down",
+                 "|0000001000|*Dec 17 12:50:02.000: %LINEPROTO-5-UPDOWN: Line protocol on Interface "
+                 "GigabitEthernet0/2, changed state to down"]
+    t[0] += 1
+    assert eng.tap_once("cml:r1") is True
+    st = eng._build_view(topo, t[0]).links["cml:l1"].status
+    assert st.kind == LinkKind.ADMIN_DOWN and st.text == "R1 Gi0/2 shut"
+    cl.lines += ["|0000001100|*Dec 17 12:51:01.000: %LINK-3-UPDOWN: Interface GigabitEthernet0/2, changed state to up",
+                 "|0000001200|*Dec 17 12:51:02.000: %LINEPROTO-5-UPDOWN: Line protocol on Interface "
+                 "GigabitEthernet0/2, changed state to up"]
+    t[0] += 1
+    eng.tap_once("cml:r1")
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UP
+    eng.console_open = set()                                         # console closed, R1 not read yet: grey
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UNKNOWN
+    eng.shutdown()
+
 def test_console_close_kicks_a_probe_and_a_last_tap():
     from labdesk_app.facts import NodeRole, TopoNode, Topology
     from labdesk_app.telemetry import TelemetryEngine, _Sched
@@ -478,3 +526,29 @@ def test_place_stacks_falls_back_to_the_compact_label():
     obst = [(45, -10, 40, 20)]                    # blocks the right part of the long label only
     assert place_stacks([full], obstacles=obst)["L"] == (50, 0, 0, True)
     assert place_stacks([full])["L"] == (50, 0, 0)      # room: the full label
+
+
+def test_tap_reads_interface_up_down_messages_once():
+    """'shutdown' typed in an open console: IOS prints %LINK-5-CHANGED / %LINEPROTO after the prompt."""
+    old = ["|0000001000|*Dec 17 09:00:01.100: %LINK-3-UPDOWN: Interface GigabitEthernet0/0, changed state to up",
+           "|0000002000|R1#"]
+    st = tap.TapState()
+    assert tap.feed(st, tap.parse_log("\n".join(old))).links == []          # priming: history is not replayed
+    typed = old[:-1] + ["|0000002000|R1#conf t", "|0000003000|R1(config)#int g0/0",
+                        "|0000004000|R1(config-if)#shutdown", "|0000005000|R1(config-if)#",
+                        "|0000007000|*Dec 17 09:10:02.300: %LINK-5-CHANGED: Interface GigabitEthernet0/0, "
+                        "changed state to administratively down",
+                        "|0000008000|*Dec 17 09:10:03.300: %LINEPROTO-5-UPDOWN: Line protocol on Interface "
+                        "GigabitEthernet0/0, changed state to down"]
+    res = tap.feed(st, tap.parse_log("\n".join(typed)))
+    assert [(m.iface, m.layer, m.state) for m in res.links] == [
+        ("GigabitEthernet0/0", "link", "administratively down"), ("GigabitEthernet0/0", "proto", "down")]
+    assert tap.feed(st, tap.parse_log("\n".join(typed))).links == []        # after the open prompt: still once
+    side = None
+    for m in res.links:
+        side = tap.fold_side(side, m)
+    assert side == "ADMIN_DOWN"                                              # proto down keeps 'shut'
+    up = [tap.LinkMsg("Gi0/0", "link", "up"), tap.LinkMsg("Gi0/0", "proto", "up")]
+    assert tap.fold_side(side, up[0]) == "PROTO_DOWN" and tap.fold_side("PROTO_DOWN", up[1]) == "UP"
+    assert tap.fold_side("UP", tap.LinkMsg("Gi0/0", "proto", "down")) == "PROTO_DOWN"
+    assert tap.fold_side(None, tap.LinkMsg("Gi0/0", "link", "down")) == "DOWN"

@@ -520,6 +520,8 @@ class NodeFacts:
     addrs: Fact[dict[str, "AddrInfo"]] | None = None  # iface_key -> addresses ('show ip interface', source cli)
     addr_overrides: dict[str, "AddrInfo"] = field(default_factory=dict)   # console tap (source 'console')
     addr_live_ts: float | None = None                 # last time an address source was read (cli / tap)
+    side_overrides: dict[str, tuple["LinkSide", float]] = field(default_factory=dict)  # console tap: iface_key ->
+    #                                                   (side from the router's %LINK/%LINEPROTO message, when seen)
     accounts: "Fact | None" = None                    # accounts.DeviceAccounts from the running-config (CONFIG tier)
     accounts_note: str = ""                           # why accounts are unknown ('needs enable secret')
     iface_macs: "Fact | None" = None                  # Junos: {mac: 'ge-0/0/0'} (live 'show interfaces')
@@ -2269,8 +2271,10 @@ def _judge_bundle(bd: Bundle, topo: Topology, facts: dict[str, NodeFacts], links
 
 # ======================================================================= link status (D4)
 def _side(topo: Topology, node_key: str, iface_label: str, facts: dict[str, NodeFacts], now: float,
-          fresh_s: float) -> tuple[LinkSide, IfFact | None, bool]:
-    """(side, iface fact, stale)"""
+          fresh_s: float, held: frozenset[str] = frozenset()) -> tuple[LinkSide, IfFact | None, bool]:
+    """(side, iface fact, stale).  ``held``: nodes not read on purpose because the user's console is open -
+    their port keeps the last state read (or a newer %LINK / %LINEPROTO message from that console), and
+    with nothing known it does not decide the colour (NOT_APPLICABLE: the other end and CML do)."""
     n = topo.nodes.get(node_key)
     if n is not None and n.role == NodeRole.ROUTER and not n.probed:
         # a router LabDesk cannot read (host-KVM without a wired collector): never assume its port is up
@@ -2278,6 +2282,14 @@ def _side(topo: Topology, node_key: str, iface_label: str, facts: dict[str, Node
     if n is None or not n.collected:
         return LinkSide.NOT_APPLICABLE, None, False
     nf = facts.get(node_key)
+    if node_key in held:
+        f = nf.iface(iface_label) if nf is not None else None
+        ov = nf.side_overrides.get(iface_key(iface_label)) if nf is not None else None
+        if ov is not None and (nf.ifaces is None or ov[1] >= nf.ifaces.ts):
+            return ov[0], f, False
+        if f is not None and f.side != LinkSide.UNKNOWN:
+            return f.side, f, False
+        return LinkSide.NOT_APPLICABLE, f, False
     if nf is None or nf.ifaces is None:
         return LinkSide.UNKNOWN, None, True
     f = nf.iface(iface_label)
@@ -2289,16 +2301,18 @@ def _side(topo: Topology, node_key: str, iface_label: str, facts: dict[str, Node
 
 
 def link_status(link: TopoLink, topo: Topology, facts: dict[str, NodeFacts], link_history: dict,
-                now: float, fresh_s: float) -> tuple[LinkStatus, LinkSide, LinkSide, IfFact | None, IfFact | None]:
+                now: float, fresh_s: float, held: frozenset[str] = frozenset()
+                ) -> tuple[LinkStatus, LinkSide, LinkSide, IfFact | None, IfFact | None]:
     """Pure D4 state machine.  Returns (status, side_a, side_b, iface_fact_a, iface_fact_b).
+    ``held``: nodes whose console the user has open (not probed; see ``_side``).
 
     ``link_history[link.key]`` may hold {'pulled_by_labdesk': ts, 'observed_stop': ts,
     'api_stop': ts, 'kvm_left_down': bool} - the evidence required for CABLE_PULLED."""
     na, nb = topo.nodes.get(link.a), topo.nodes.get(link.b)
     la, lb = (na.label if na else "?"), (nb.label if nb else "?")
     sa_short, sb_short = short_iface(link.iface_a), short_iface(link.iface_b)
-    side_a, fa, stale_a = _side(topo, link.a, link.iface_a, facts, now, fresh_s)
-    side_b, fb, stale_b = _side(topo, link.b, link.iface_b, facts, now, fresh_s)
+    side_a, fa, stale_a = _side(topo, link.a, link.iface_a, facts, now, fresh_s, held)
+    side_b, fb, stale_b = _side(topo, link.b, link.iface_b, facts, now, fresh_s, held)
 
     def done(st):
         return st, side_a, side_b, fa, fb
@@ -2369,6 +2383,15 @@ def link_status(link: TopoLink, topo: Topology, facts: dict[str, NodeFacts], lin
                                "state unknown", "No recent information from " + " and ".join(names) + ".",
                                False, stale))
     # 8. up
+    on_console = [lbl for k, lbl in ((link.a, la), (link.b, lb)) if k in held]
+    if on_console:
+        who = " and ".join(on_console)
+        read = [f"{lbl} {ifn} up" for k, lbl, ifn, s, _st in sides if s == LinkSide.UP and k not in held]
+        return done(LinkStatus(LinkKind.UP, text="up", plain_text=(
+            (", ".join(read) + ". " if read else "CML: the link is started. ") +
+            f"{who} is not read while {'their consoles are' if len(on_console) > 1 else 'its console is'} "
+            "open - LabDesk keeps the last state it read and watches that console for interface up/down "
+            "messages."), api_certain=False))
     if side_a == side_b == LinkSide.NOT_APPLICABLE:
         # no end is read from a device: only CML's own runtime state says anything about this cable
         return done(LinkStatus(LinkKind.UP, text="up", plain_text="CML state: the link is started and both nodes "
@@ -2411,7 +2434,7 @@ def _rid_map(facts: dict[str, NodeFacts], ip_owner) -> dict[str, str]:
 
 def join_facts(topo: Topology, facts: dict[str, NodeFacts], link_history: dict, now: float,
                fresh_s: float, verified_internet: dict[str, float] | None = None,
-               verify_ttl: float = 300.0) -> JoinResult:
+               verify_ttl: float = 300.0, held: frozenset[str] = frozenset()) -> JoinResult:
     segs, link_seg = build_segments(topo)
     ip_owner = _ip_owners(topo, facts)
     rid_map = _rid_map(facts, ip_owner)
@@ -2420,7 +2443,7 @@ def join_facts(topo: Topology, facts: dict[str, NodeFacts], link_history: dict, 
     # ---- link status + P2P
     links: dict[str, LinkFacts] = {}
     for lk, l in topo.links.items():
-        st, sa, sb, fa, fb = link_status(l, topo, facts, link_history, now, fresh_s)
+        st, sa, sb, fa, fb = link_status(l, topo, facts, link_history, now, fresh_s, held)
         lf = LinkFacts(lk, sa, sb, fa, fb, st, link_seg.get(lk))
         seg = segs.get(lf.segment_id)
         # subnet / addressing

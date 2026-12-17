@@ -11,6 +11,10 @@ Log format (one line per CR/LF): ``|0004887327|R1(config-subif)#ip add 172.16.99
 (the number is a per-console millisecond counter).  The log holds the raw echo, so line edits
 show up as ``\\b \\b`` and a Tab completion re-draws the line (``R1>sh`` then ``R1>show  clo``):
 both are handled.  Pure functions only (no I/O); fixtures: tests/fixtures/switching/R1__console_log_*.
+
+The same log carries the router's own interface messages (``%LINK-3-UPDOWN``, ``%LINK-5-CHANGED``,
+``%LINEPROTO-5-UPDOWN``), so a ``shutdown`` typed in that console - or a cable state change - is seen while
+probing is paused, and the cable's colour stays true (``FeedResult.links``, ``fold_side``).
 """
 from __future__ import annotations
 
@@ -19,6 +23,8 @@ from dataclasses import dataclass, field
 
 from .common import ANSI_RE, IP, SYSLOG_RE, expand_iface, mask_to_len
 
+LINK_RE = re.compile(r"Interface (?P<iface>[^,\s]+), changed state to (?P<state>administratively down|down|up)")
+PROTO_RE = re.compile(r"Line protocol on Interface (?P<iface>[^,\s]+), changed state to (?P<state>down|up)")
 LOG_RE = re.compile(r"^\|(?P<ts>\d+)\|(?P<text>.*)$")
 PROMPT_RE = re.compile(r"^(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*)(?P<cfg>\((?P<mode>config[^)]*)\))?(?P<p>[>#])"
                        r"(?P<cmd>.*)$")
@@ -44,6 +50,38 @@ class AddrCmd:
 
 
 @dataclass
+class LinkMsg:
+    """One interface up/down message from the router.  ``layer``: 'link' (physical / shutdown) or 'proto'."""
+    iface: str                       # as the router printed it ('GigabitEthernet0/0')
+    layer: str
+    state: str                       # 'up' | 'down' | 'administratively down'
+    ts: int = 0
+
+
+def link_msg(text: str) -> LinkMsg | None:
+    m = SYSLOG_RE.match(text.strip())
+    if not m:
+        return None
+    if m["fac"] == "LINK":
+        lm = LINK_RE.search(m["text"])
+        return LinkMsg(lm["iface"], "link", lm["state"]) if lm else None
+    if m["fac"] == "LINEPROTO":
+        lm = PROTO_RE.search(m["text"])
+        return LinkMsg(lm["iface"], "proto", lm["state"]) if lm else None
+    return None
+
+
+def fold_side(side: str | None, msg: LinkMsg) -> str:
+    """The port's side ('UP' | 'ADMIN_DOWN' | 'DOWN' | 'PROTO_DOWN', the values of facts.LinkSide) after
+    ``msg``.  IOS prints the physical change first, then the line protocol, so 'link up' alone is not up yet."""
+    if msg.layer == "link":
+        return {"administratively down": "ADMIN_DOWN", "down": "DOWN"}.get(msg.state, "PROTO_DOWN")
+    if msg.state == "up":
+        return "UP"
+    return "PROTO_DOWN" if side in (None, "UP", "UNKNOWN") else side
+
+
+@dataclass
 class TapState:
     """Per-node cursor + CLI context, kept between reads."""
     cursor: tuple[int, int] | None = None     # (log ts, lines consumed at that ts)
@@ -51,6 +89,7 @@ class TapState:
     host: str | None = None
     lines_seen: int = 0
     primed: bool = False                      # the first read only establishes the context
+    link_seen: dict = field(default_factory=dict)   # (ts, text) of interface messages already reported
 
 
 def _edit(s: str) -> str:
@@ -168,6 +207,7 @@ class FeedResult:
     pending: bool = False            # stopped at a last command line that may still get an error
     config_done: bool = False        # '%SYS-5-CONFIG_I' seen (left config mode)
     reset: bool = False              # the log restarted (node rebooted / cleared)
+    links: list[LinkMsg] = field(default_factory=list)   # new interface up/down messages, oldest first
 
 
 def feed(state: TapState, log: list[LogLine], final: bool = False) -> FeedResult:
@@ -188,6 +228,7 @@ def feed(state: TapState, log: list[LogLine], final: bool = False) -> FeedResult
         if log[-1].ts < cts:
             res.reset = True                 # the counter went backwards: the node restarted
             state.cursor, state.iface = None, None
+            state.link_seen.clear()
         else:
             seen = 0
             start = len(log)
@@ -250,6 +291,20 @@ def feed(state: TapState, log: list[LogLine], final: bool = False) -> FeedResult
     elif state.cursor is None and start > 0:
         last = log[start - 1]
         state.cursor = (last.ts, sum(1 for ln in log[:start] if ln.ts == last.ts))
+    # interface messages: IOS prints them after the prompt (a few seconds after 'shutdown'), so they are read
+    # past the open prompt line too; each one is reported once (the first read only remembers what is there)
+    for ln in log[start:]:
+        if "UPDOWN" not in ln.text and "CHANGED" not in ln.text:
+            continue
+        msg = link_msg(ln.text)
+        if msg is None or (ln.ts, ln.text) in state.link_seen:
+            continue
+        state.link_seen[(ln.ts, ln.text)] = True
+        if not priming:
+            msg.ts = ln.ts
+            res.links.append(msg)
+    while len(state.link_seen) > 500:
+        state.link_seen.pop(next(iter(state.link_seen)))
     state.primed = True
     state.lines_seen += max(0, stop - start)
     return res
