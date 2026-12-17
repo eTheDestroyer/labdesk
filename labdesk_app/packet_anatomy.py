@@ -476,6 +476,110 @@ def header_grid(lay: Layer) -> list[list[Cell]]:
     return []
 
 
+
+# ------------------------------------------------------------------------------------------ hover help
+HEADER_REFS = {"eth": "IEEE 802.3", "vlan": "IEEE 802.1Q", "ip": "RFC 791", "gre": "RFC 2784 + RFC 2890 (key)",
+               "esp": "RFC 4303", "tcp": "RFC 9293", "udp": "RFC 768 (NAT-T: RFC 3948)"}
+
+FIELD_HELP = {
+    ("eth", "DESTINATION MAC"): "The MAC of the next box on this cable (the next router), not the final one.",
+    ("eth", "SOURCE MAC"): "The MAC of the router sending on this cable.",
+    ("eth", "ETHERTYPE"): "What comes next: 0x0800 means an IPv4 packet follows.",
+    ("vlan", "TPID"): "0x8100 marks this as a VLAN tag.",
+    ("vlan", "PRIORITY"): "Quality-of-service class of the frame (0-7).",
+    ("vlan", "DEI"): "1 = may be dropped first when the link is congested.",
+    ("vlan", "VLAN ID"): "Which VLAN the frame belongs to.",
+    ("ip", "VERSION"): "4 = IPv4.",
+    ("ip", "HEADER LENGTH"): "Size of this IP header, counted in 4-byte words (5 = 20 bytes, no options).",
+    ("ip", "TYPE OF SERVICE"): "Priority marking (DSCP) for QoS. 0 = normal.",
+    ("ip", "TOTAL LENGTH"): "Size of the whole IP packet: this header plus everything inside it.",
+    ("ip", "IDENTIFICATION"): "A number per packet, so the pieces can be put back together if it gets fragmented.",
+    ("ip", "FLAGS"): "DF = Don't Fragment: too big means dropped, not cut. MF = more fragments follow.",
+    ("ip", "FRAGMENT OFFSET"): "Where this piece goes in the original packet. 0 = first (or only) piece.",
+    ("ip", "TIME TO LIVE"): "Hop counter: every router takes 1 off; at 0 the packet is dropped (stops loops).",
+    ("ip", "PROTOCOL"): "What is inside this IP packet: 6 = TCP, 17 = UDP, 47 = GRE, 50 = ESP.",
+    ("ip", "HEADER CHECKSUM"): "Error check of this header only. Every router recomputes it (TTL changes).",
+    ("ip", "OPTIONS"): "Rare extra settings; they make the header longer than 20 bytes.",
+    ("gre", "FLAGS (C K S)"): "Which optional fields follow: C = checksum, K = key, S = sequence number.",
+    ("gre", "VERSION"): "Always 0 for GRE.",
+    ("gre", "PROTOCOL TYPE"): "What GRE carries: 0x0800 = an IPv4 packet (the inner packet).",
+    ("gre", "CHECKSUM"): "Optional error check of the GRE header and its payload.",
+    ("gre", "KEY"): "The 'tunnel key' number. It must match on every router of the DMVPN cloud, "
+                    "or the packet is ignored.",
+    ("gre", "SEQUENCE NUMBER"): "Optional counter to keep packets in order.",
+    ("esp", "SECURITY PARAMETERS INDEX (SPI)"): "Which IPsec tunnel (security association) decrypts this packet.",
+    ("esp", "SEQUENCE NUMBER"): "Counts up with every packet - stops replayed packets.",
+    ("esp", "INITIALIZATION VECTOR"): "Random start value for the encryption, sent in the clear.",
+    ("tcp", "SOURCE PORT"): "The sender's port - which program or session sent it.",
+    ("tcp", "DESTINATION PORT"): "The receiver's port - which service gets it (179 = BGP, 22 = SSH, 23 = Telnet).",
+    ("tcp", "SEQUENCE NUMBER"): "Position of this data in the byte stream, so it arrives in order.",
+    ("tcp", "ACKNOWLEDGMENT NUMBER"): "The next byte the sender expects back - confirms what arrived.",
+    ("tcp", "DATA OFFSET"): "Size of this TCP header in 4-byte words (5 = 20 bytes, no options).",
+    ("tcp", "FLAGS"): "SYN opens, ACK confirms, PSH delivers now, FIN closes, RST aborts.",
+    ("tcp", "WINDOW"): "How many more bytes the receiver can accept right now.",
+    ("tcp", "CHECKSUM"): "Error check of the TCP header and its data.",
+    ("tcp", "URGENT POINTER"): "Almost never used - 0.",
+    ("tcp", "OPTIONS"): "Extra settings, sent mostly in the SYN. MSS = the biggest data per segment.",
+    ("tcp", "MSS (in the SYN)"): "Biggest TCP data per packet. The tunnel rewrites it to adjust-mss in the SYN, "
+                                 "so the packet fits the tunnel without fragmenting.",
+    ("udp", "SOURCE PORT"): "The sender's port (4500 = IPsec through NAT).",
+    ("udp", "DESTINATION PORT"): "The receiver's port (500 = IKE, 4500 = IPsec through NAT).",
+    ("udp", "LENGTH"): "Size of the UDP header plus its data.",
+    ("udp", "CHECKSUM"): "Error check of the UDP header and data (0 = not used).",
+}
+
+_IP_WHO = {
+    G_UNDERLAY: ("The sending router's real address on the cable - its tunnel source (NBMA address).",
+                 "The other router's real address on the cable - the tunnel's far end (NBMA address)."),
+    G_INNER: ("Who really sent the packet - kept the same all the way through the tunnel.",
+              "Who the packet is really for - kept the same all the way through the tunnel."),
+}
+
+_BLOCK_HELP = {"data": "What the packet carries: the payload the headers deliver.",
+               "enc": "Encrypted by IPsec - nobody on the cable can read what is inside.",
+               "esptr": "ESP padding + pad length + next header + the integrity check (ICV).",
+               "pad": "Zeros added so the Ethernet frame reaches the 60-byte minimum."}
+
+
+_IP_TOTAL = {G_UNDERLAY: " On the cable it must stay at most 1500 (the interface MTU).",
+             G_INNER: " This is the number the tunnel's ip mtu is checked against."}
+
+
+def header_ref(lay: Layer) -> str:
+    """The standard that defines this header ('' for data)."""
+    return HEADER_REFS.get(lay.key, "")
+
+
+def field_help(lay: Layer, label: str) -> str:
+    """One plain sentence: what this field of this header is for."""
+    if lay.key == "ip" and label in ("SOURCE IP ADDRESS", "DESTINATION IP ADDRESS") and lay.group in _IP_WHO:
+        return _IP_WHO[lay.group][label.startswith("DEST")]
+    if (lay.key, label) in FIELD_HELP:
+        extra = _IP_TOTAL.get(lay.group, "") if (lay.key, label) == ("ip", "TOTAL LENGTH") else ""
+        return FIELD_HELP[(lay.key, label)] + extra
+    return _BLOCK_HELP.get(lay.key, "")
+
+
+def where(offset: int, bits: int) -> str:
+    """'Bits 16-31 (bytes 2-3) of the header' for a field starting at bit ``offset``."""
+    last = offset + bits - 1
+    out = f"Bit {offset}" if bits == 1 else f"Bits {offset}-{last}"
+    if offset % 8 == 0 and bits % 8 == 0:
+        a, b = offset // 8, last // 8
+        out += f" (byte {a})" if a == b else f" (bytes {a}-{b})"
+    return out + " of the header"
+
+
+def cell_offsets(rows: list[list[Cell]]) -> list[list[int]]:
+    """The bit where each cell starts, counted from the start of the header."""
+    out, o = [], 0
+    for row in rows:
+        out.append([])
+        for c in row:
+            out[-1].append(o)
+            o += cell_bits(c)
+    return out
+
 def addresses(a: Anatomy) -> list[tuple[str, str, str, str]]:
     """[(which, group, source, destination)] of the IP headers in ``a``, outer first."""
     out = []

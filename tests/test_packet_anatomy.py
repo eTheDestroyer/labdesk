@@ -212,3 +212,57 @@ def test_header_grids_are_32_bits_wide():
     assert [P.cell_bits(r[0]) for r in eth] == [48, 48, 16]          # a MAC is 48 bits, the EtherType 16
     inner = P.header_grid(P.model(P.TunnelSettings()).layers[3])
     assert inner[2][1] == ("PROTOCOL", "6 TCP", 8) and inner[0][3] == ("TOTAL LENGTH", "1400 B", 16)
+
+
+def test_every_header_field_has_hover_help_and_a_place():
+    udp = _ip("192.0.2.1", "198.51.100.1", 17, struct.pack("!HHHH", 4500, 4500, 16, 0) + b"\x00" * 8)
+    vlan = b"\x00\x11\x22\x33\x44\x55" + b"\x66\x77\x88\x99\xaa\xbb" + struct.pack("!HHH", 0x8100, 30, 0x0800) + \
+        _ip("10.1.1.1", "10.1.1.2", 6, _tcp(1000, 179, b"x" * 10))
+    packets = [P.decode(_dmvpn_tcp(1360, mss=1360, syn=True)), P.decode(_eth(udp)), P.decode(vlan),
+               P.model(P.TunnelSettings()), P.model(P.TunnelSettings(ipsec=True))]
+    seen = set()
+    for a in packets:
+        for lay in a.layers:
+            rows = P.header_grid(lay)
+            if rows:
+                assert P.header_ref(lay), lay.title
+            for row in rows:
+                for c in row:
+                    assert P.field_help(lay, c[0]), (lay.key, c[0])
+                    seen.add(lay.key)
+    assert {"eth", "vlan", "ip", "gre", "tcp", "udp", "esp"} <= seen
+    outer, inner = P.model(P.TunnelSettings()).layers[1], P.model(P.TunnelSettings()).layers[3]
+    assert "tunnel source" in P.field_help(outer, "SOURCE IP ADDRESS")
+    assert "really sent" in P.field_help(inner, "SOURCE IP ADDRESS")
+    assert "1500" in P.field_help(outer, "TOTAL LENGTH") and "ip mtu" in P.field_help(inner, "TOTAL LENGTH")
+    assert P.where(16, 16) == "Bits 16-31 (bytes 2-3) of the header" and P.where(48, 3) == "Bits 48-50 of the header"
+    ip_rows = P.header_grid(outer)
+    offs = P.cell_offsets(ip_rows)
+    assert offs[0] == [0, 4, 8, 16] and offs[3] == [96] and offs[4] == [128]   # source IP at byte 12, dest at 16
+
+
+def test_pointing_at_a_box_and_a_field(app):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from labdesk_app.ui.packet_view import PacketDialog
+
+    def move(w, pt):
+        app.sendEvent(w, QMouseEvent(QMouseEvent.MouseMove, QPointF(pt), w.mapToGlobal(QPointF(pt)),
+                                     Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+
+    dlg = PacketDialog(None, P.decode(_dmvpn_tcp(1360)), P.TunnelSettings())
+    dlg.resize(1000, 700)
+    dlg.show()
+    app.processEvents()
+    gre = next(i for i, lay in enumerate(dlg.bar.anatomy.layers) if lay.key == "gre")
+    move(dlg.bar, dlg.bar._boxes[gre].center())
+    assert dlg.grid.layer.key == "gre" and dlg.bar.selected == gre
+    from PySide6.QtCore import QEvent
+    app.sendEvent(dlg.bar, QEvent(QEvent.Leave))                    # going down to the diagram keeps GRE
+    assert dlg.grid.layer.key == "gre"
+    dlg.grid.repaint()
+    cell = next(r for r, ri, ci in dlg.grid._cells if dlg.grid.rows[ri][ci][0] == "KEY")
+    move(dlg.grid, cell.center())
+    tip = dlg.grid.help_text(*dlg.grid.hover)
+    assert "KEY" in tip and "tunnel key" in tip and "bytes 4-7" in tip and "RFC 2890" in tip
+    dlg.close()
