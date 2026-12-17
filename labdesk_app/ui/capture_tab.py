@@ -132,11 +132,20 @@ class CaptureTab(QWidget):
         v.addWidget(self.empty)
         self.table = make_table(["Time", "Proto", "Info", "Source", "Destination", "Link"])
         self.table.setVisible(False)
+        self.table.setToolTip("Double-click a packet to see its headers inside the DMVPN tunnel")
+        self.table.cellDoubleClicked.connect(lambda *_: self.show_packet())
         if compact:
             self.table.setMinimumHeight(260)
         v.addWidget(self.table, 0 if compact else 1)
 
-        bottom = QHBoxLayout()
+        bottom_w = QWidget()
+        bottom = FlowLayout(bottom_w, 0, 6, 6)          # wraps in the narrow cable card
+        self.pkt_btn = QPushButton(icons.icon("document-properties"), "Show packet")
+        self.pkt_btn.setToolTip("Pop up the selected packet as its headers (Ethernet | outer IP | GRE | inner IP | "
+                                "TCP | data) with ip mtu / adjust-mss checks. Nothing selected: the biggest "
+                                "packet the DMVPN tunnel lets through")
+        self.pkt_btn.clicked.connect(self.show_packet)
+        bottom.addWidget(self.pkt_btn)
         self.ws_btn = QPushButton(icons.icon("document-open"), "Open in Wireshark")
         self.ws_btn.setToolTip("Download the capture (merged when it ran on several links) and open Wireshark "
                                "on it, with the display filter set to this protocol")
@@ -145,8 +154,7 @@ class CaptureTab(QWidget):
         self.save_btn.clicked.connect(lambda: self._export(open_it=False))
         bottom.addWidget(self.ws_btn)
         bottom.addWidget(self.save_btn)
-        bottom.addStretch(1)
-        v.addLayout(bottom)
+        v.addWidget(bottom_w)
 
         self.timer = QTimer(self)
         self.timer.setInterval(POLL_MS)
@@ -368,6 +376,49 @@ class CaptureTab(QWidget):
 
         self.win.runner.submit(s.save_pcap, client, dest, on_done=done,
                                on_error=lambda e: self._notify(f"Could not get the capture: {e}", "warn"))
+
+    def _selected_row(self) -> C.CaptureRow | None:
+        s = self._session()
+        i = self.table.currentRow()
+        if s is None or not self.table.isVisible() or not self.table.selectedItems() or not 0 <= i < len(s.rows):
+            return None
+        return s.rows[i]
+
+    def tunnel_settings(self):
+        from .. import packet_anatomy as P
+        ends = self.target.ends if self.target is not None else []
+        return P.tunnel_settings([(label, getattr(nt, "config_text", None)) for label, nt in ends])
+
+    def show_packet(self) -> None:
+        """Download the selected packet's frame (its link's .pcap) and pop it up; nothing selected: the model."""
+        from .. import packet_anatomy as P
+        settings = self.tunnel_settings()
+        row = self._selected_row()
+        s = self._session()
+        client = self._client()
+        where = self.target.name if self.target is not None else ""
+        if row is None or s is None or client is None:
+            self._pop(None, settings, f"{where} · no packet selected: the biggest TCP segment the tunnel carries")
+            return
+        self.status.setText("Reading the packet from CML…")
+
+        def done(frame):
+            self._fill(s)
+            if not frame:
+                self._notify("CML's capture file does not have that packet (any more)", "warn")
+                self._pop(None, settings, where)
+                return
+            a = P.decode(frame, f"Packet #{row.no} · {row.protocol}")
+            self._pop(a, settings, f"{where} · {row.source} → {row.destination} · {row.info}")
+
+        self.win.runner.submit(s.frame, client, row, on_done=done,
+                               on_error=lambda e: self._notify(f"Could not read the packet: {e}", "warn"))
+
+    def _pop(self, captured, settings, subtitle: str) -> None:
+        from .packet_view import PacketDialog
+        dlg = PacketDialog(self.window() if self.window() is not self else None, captured, settings, subtitle)
+        self._dialog = dlg                       # keep it alive while it is open (non-modal)
+        dlg.show()
 
     def _notify(self, text: str, level: str) -> None:
         self.status.setText(html.escape(text))

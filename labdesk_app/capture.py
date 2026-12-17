@@ -205,6 +205,8 @@ class CaptureRow:
     protocol: str
     length: str
     info: str
+    no: int = 0              # the packet's number in its link's .pcap (1-based, from CML's packet list)
+    link_id: str = ""
 
 
 @dataclass
@@ -223,6 +225,7 @@ class CaptureSession:
     stopped: bool = False
     rows: list[CaptureRow] = field(default_factory=list)
     raw_count: int = 0                                            # packets CML captured (before trimming)
+    pcaps: dict[str, bytes] = field(default_factory=dict)         # link id -> downloaded .pcap (Show packet)
 
     @property
     def deadline(self) -> float:
@@ -277,12 +280,28 @@ class CaptureSession:
                     t = float(r.get("time") or 0.0)
                 except ValueError:
                     t = 0.0
+                try:
+                    no = int(r.get("no") or 0)
+                except ValueError:
+                    no = 0
                 rows.append(CaptureRow(t, by_id[lid].label, str(r.get("source", "")),
                                        str(r.get("destination", "")), str(r.get("protocol", "")),
-                                       str(r.get("length", "")), str(r.get("info", ""))))
+                                       str(r.get("length", "")), str(r.get("info", "")), no, lid))
         rows.sort(key=lambda r: r.t)
         self.rows, self.raw_count = rows, raw
         return rows
+
+    def frame(self, client, row: CaptureRow) -> bytes | None:
+        """The raw bytes of one captured packet (its link's .pcap is downloaded once, again while running)."""
+        if not row.link_id or row.no < 1:
+            return None
+        from .packet_anatomy import pcap_frames
+        data = self.pcaps.get(row.link_id)
+        if data is None or self.running():
+            data = client.capture_pcap(row.link_id) or b""
+            self.pcaps[row.link_id] = data
+        frames = pcap_frames(data)
+        return frames[row.no - 1] if row.no <= len(frames) else None
 
     def save_pcap(self, client, dest: Path | str | None = None) -> Path:
         """Download the .pcap of every started link and merge them (mergecap) into one file.
