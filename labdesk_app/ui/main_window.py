@@ -597,6 +597,16 @@ class MainWindow(QMainWindow):
                                      "Ask Claude about the lab or for a change (each change waits for your Apply)",
                                      icon="help-contents")
         tb.addAction(self.a_assistant)
+        self.a_share = self._act("Share", self.open_share, None,
+                                 "Offline until you share: make a private link to this LabDesk, or stop sharing",
+                                 icon="document-export")
+        from .share_dialog import available as _share_available
+        self.a_share.setVisible(_share_available())
+        tb.addAction(self.a_share)
+        if _share_available():
+            from .. import web_share
+            QTimer.singleShot(1500, lambda: self.runner.submit(web_share.status, on_done=self._sync_share,
+                                                               on_error=lambda e: None))
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
@@ -2796,6 +2806,16 @@ class MainWindow(QMainWindow):
         for w in (self.infobar, self.notifybar, self.empty):
             if w.isVisible():
                 w.reposition()
+
+    def open_share(self):
+        from .share_dialog import ShareDialog
+        ShareDialog(self).exec()
+
+    def _sync_share(self, st: dict):
+        on = bool(st.get("sharing"))
+        self.a_share.setText("Shared" if on else "Share")
+        self.a_share.setToolTip("Shared by link - click to see the link or stop sharing" if on else
+                                "Offline until you share: make a private link to this LabDesk")
 
     def show_assistant(self):
         self.assistant_dock.show()

@@ -1,0 +1,10 @@
+[Unit]
+Description=LabDesk web: share-link gate on 127.0.0.1:6081 (only the current share link gets in)
+PartOf=labdesk-web.target
+After=labdesk-web-novnc.service
+
+[Service]
+Environment=PYTHONPATH=@LABDESK@
+ExecStart=@LABDESK@/.venv/bin/python -m labdesk_app.web_share serve
+Restart=always
+RestartSec=3

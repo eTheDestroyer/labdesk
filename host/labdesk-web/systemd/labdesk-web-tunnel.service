@@ -1,9 +1,10 @@
 [Unit]
-Description=LabDesk web: https address from anywhere (Cloudflare quick tunnel -> 127.0.0.1:6080)
+Description=LabDesk web: internet address (Cloudflare quick tunnel -> share gate 127.0.0.1:6081; nothing gets in without the share link)
+After=labdesk-web-share.service network-online.target
 PartOf=labdesk-web.target
-After=labdesk-web-novnc.service network-online.target
+Requires=labdesk-web-share.service
 
 [Service]
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6081
 Restart=always
 RestartSec=10

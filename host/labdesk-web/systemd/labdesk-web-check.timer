@@ -1,0 +1,7 @@
+[Unit]
+Description=LabDesk web: tunnel watchdog every 2 minutes
+PartOf=labdesk-web.target
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=2min

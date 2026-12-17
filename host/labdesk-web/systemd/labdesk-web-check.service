@@ -1,0 +1,8 @@
+[Unit]
+Description=LabDesk web: keep a working internet address (replace a quick-tunnel address Cloudflare never published)
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=@LABDESK@
+ExecStart=@LABDESK@/.venv/bin/python -m labdesk_app.web_share check
+LogLevelMax=notice

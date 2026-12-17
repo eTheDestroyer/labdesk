@@ -1,6 +1,6 @@
 [Unit]
-Description=LabDesk in a browser (virtual screen + LabDesk + noVNC + Cloudflare quick tunnel)
-Wants=labdesk-web-vnc.service labdesk-web-wm.service labdesk-web-app.service labdesk-web-novnc.service labdesk-web-tunnel.service
+Description=LabDesk in a browser (virtual screen + LabDesk + noVNC + share gate + tunnel); offline until Share is pressed
+Wants=labdesk-web-vnc.service labdesk-web-wm.service labdesk-web-app.service labdesk-web-novnc.service labdesk-web-share.service labdesk-web-tunnel.service labdesk-web-check.timer
 
 [Install]
 WantedBy=default.target

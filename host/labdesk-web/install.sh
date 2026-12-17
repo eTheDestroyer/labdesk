@@ -3,7 +3,8 @@
 #     host/labdesk-web/install.sh            install / update, enable at boot, start
 #     host/labdesk-web/install.sh --remove   stop, disable, remove the units and the labdesk-web command
 # One LabDesk runs on a virtual screen (:5); the browser reaches it through noVNC (127.0.0.1:6080, browser
-# login + VNC password) and a Cloudflare quick tunnel (https://<random>.trycloudflare.com).
+# login + VNC password).  Offline from the internet until Share is pressed (LabDesk toolbar or
+# 'labdesk-web share'): then a Cloudflare quick tunnel serves it, and only the share link gets in.
 # Passwords: ~/.config/labdesk-web/credentials (created once, mode 0600).  Idempotent.
 set -eu
 [ "$(id -u)" != 0 ] || { echo "run as your own user, not root" >&2; exit 1; }
@@ -49,7 +50,8 @@ install -d "$UNITDIR" "$BIN"
 for u in $UNITS; do
     sed "s|@LABDESK@|$APP|g" "$HERE/systemd/$u" > "$UNITDIR/$u"
 done
-install -m 0755 "$HERE/bin/labdesk-web" "$BIN/labdesk-web"
+sed "s|@LABDESK@|$APP|g" "$HERE/bin/labdesk-web" > "$BIN/labdesk-web"
+chmod 0755 "$BIN/labdesk-web"
 systemctl --user daemon-reload
 systemctl --user enable labdesk-web.target >/dev/null
 systemctl --user restart labdesk-web.target
