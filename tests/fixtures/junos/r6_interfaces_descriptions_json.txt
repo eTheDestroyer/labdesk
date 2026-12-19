@@ -1,0 +1,33 @@
+{
+    "interface-information" : [
+    {
+        "attributes" : {"xmlns" : "http://xml.juniper.net/junos/26.2R0/junos-interface", 
+                        "junos:style" : "description"
+                       }, 
+        "physical-interface" : [
+        {
+            "name" : [
+            {
+                "data" : "ge-0/0/0"
+            }
+            ], 
+            "admin-status" : [
+            {
+                "data" : "up"
+            }
+            ], 
+            "oper-status" : [
+            {
+                "data" : "up"
+            }
+            ], 
+            "description" : [
+            {
+                "data" : "to R5 Gi0/3"
+            }
+            ]
+        }
+        ]
+    }
+    ]
+}

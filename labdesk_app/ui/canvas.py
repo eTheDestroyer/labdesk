@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene, QGraphicsView
 from ..catalog import BY_KEY
 from . import theme as T
 from .graphics import AdjacencyOverlay, BundleItem, LinkItem, NodeItem, PacketItem, RenderCtx
+from .config_peek import ConfigPeek
 from .hovercard import HOVER_DELAY_MS, HoverCard
 
 MIME = "application/x-labdesk-device"
@@ -270,6 +271,13 @@ class LabView(QGraphicsView):
         # live hover card (ui/hovercard.py): shown HOVER_DELAY_MS after the pointer rests on a device tile
         self.card_provider = None                    # callable(NodeItem) -> (CardModel, QPixmap | None) | None
         self.hover_card = HoverCard(self.viewport())
+        # running-config peek next to the card of a router (ui/config_peek.py); None provider: no peek
+        self.config_provider = None                  # callable(NodeItem) -> ConfigPeekModel | None
+        self.config_peek = ConfigPeek(self.viewport())
+        self._peek_grace = QTimer(self)
+        self._peek_grace.setSingleShot(True)
+        self._peek_grace.setInterval(350)
+        self._peek_grace.timeout.connect(self.hide_hover_card)
         self._hover_item: NodeItem | None = None
         self._hover_pos = None
         self._hover_timer = QTimer(self)
@@ -362,22 +370,50 @@ class LabView(QGraphicsView):
     # ------------------------------------------------------------ hover card
     def hide_hover_card(self) -> None:
         self._hover_timer.stop()
+        self._peek_grace.stop()
         self._hover_item = None
         self.hover_card.dismiss()
+        self.config_peek.dismiss()
+
+    def _peek_model(self, node):
+        if self.config_provider is None:
+            return None
+        try:
+            return self.config_provider(node)
+        except Exception:  # noqa: BLE001  - the peek must never break the canvas
+            return None
+
+    def _over_peek(self, view_pos) -> bool:
+        """Pointer on the config peek - or on the hover card it has to cross to get there."""
+        if not self.config_peek.isVisible():
+            return False
+        for w, sh in ((self.config_peek, ConfigPeek.SH), (self.hover_card, HoverCard.SH)):
+            if w.isVisible() and w.geometry().adjusted(sh, sh, -sh, -sh).contains(view_pos):
+                return True
+        return False
 
     def _track_hover(self, view_pos) -> None:
         if self.card_provider is None or self._pan is not None or self._rubber is not None:
             return
+        if self._over_peek(view_pos):
+            self._peek_grace.stop()
+            return                                   # reading the config: card and peek stay
         node = self.node_at(view_pos)
         if node is not None and node.has_card and \
                 node.card_hit(node.mapFromScene(self.mapToScene(view_pos)), self.zoom_level()):
             self._hover_pos = view_pos
+            self._peek_grace.stop()
             if node is not self._hover_item:
                 self.hover_card.dismiss()
+                self.config_peek.dismiss()
                 self._hover_item = node
                 self._hover_timer.start()
             elif not self.hover_card.isVisible() and not self._hover_timer.isActive():
                 self._hover_timer.start()
+            return
+        if self.config_peek.isVisible():
+            if not self._peek_grace.isActive():
+                self._peek_grace.start()             # a moment to cross the gap to the card / peek
             return
         if self._hover_item is not None or self.hover_card.isVisible():
             self.hide_hover_card()
@@ -394,6 +430,10 @@ class LabView(QGraphicsView):
             return
         model, icon = got
         self.hover_card.show_card(model, icon, self._hover_pos)
+        peek = self._peek_model(node)
+        if peek is not None:
+            self.config_peek.set_model(peek)
+            self.config_peek.show_beside(self.hover_card)
 
     def refresh_hover_card(self) -> None:
         """New facts arrived: rebuild the visible card in place (or drop it if its node is gone)."""
@@ -410,6 +450,11 @@ class LabView(QGraphicsView):
             got = None
         if got:
             self.hover_card.set_model(got[0], got[1])
+            if self.config_peek.isVisible():
+                peek = self._peek_model(node)
+                if peek is not None:
+                    self.config_peek.set_model(peek)
+                    self.config_peek.show_beside(self.hover_card)
 
     def viewportEvent(self, ev):  # noqa: N802
         if ev.type() in (QEvent.Leave, QEvent.DragEnter):
@@ -545,6 +590,14 @@ class LabView(QGraphicsView):
         self.canvas_context.emit(self.mapToScene(ev.pos()), ev.globalPos())
 
     def wheelEvent(self, ev):
+        pos = ev.position().toPoint()
+        if self.config_peek.isVisible() and not (ev.modifiers() & Qt.ControlModifier) and \
+                (self._over_peek(pos) or self.node_at(pos) is self._hover_item):
+            d = ev.angleDelta().y()
+            if d:
+                self.config_peek.scroll_lines(-3 * round(d / 120) or (-1 if d > 0 else 1))
+            ev.accept()                              # the wheel reads the config while it is shown
+            return
         self.hide_hover_card()
         if ev.modifiers() & Qt.ControlModifier:
             self.zoom(1.15 if ev.angleDelta().y() > 0 else 1 / 1.15)

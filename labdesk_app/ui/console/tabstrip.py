@@ -9,6 +9,9 @@ The dot of a tab shows the SESSION state only, coded by shape:
 * solid dot             session live - output received
 * ring with a slash     session ended (red only when the exit status is not 0)
 
+Reorder: drag a tab sideways (the other tabs make room as it passes their middle), or Ctrl+Shift+PgUp /
+PgDn in the terminal, or "Move tab left / right" in the console menu.
+
 Overflow: tabs first shrink to 96 px, then the strip scrolls a whole tab at a time (wheel, or a click on a
 chevron).  A scrolled strip always starts with a whole tab right of the left chevron, and a tab that would
 show less than its dot and a first character before the right chevron is not painted at all - no tab is
@@ -21,7 +24,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPen
-from PySide6.QtWidgets import QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from .. import theme as T
 from . import TAB_STRIP_H
@@ -66,6 +69,7 @@ class Tab:
 class ConsoleTabStrip(QWidget):
     selected = Signal(int)
     close_requested = Signal(int)
+    moved = Signal(int, int)                 # from, to: a tab was dragged to a new place
     menu_requested = Signal(QPoint)          # global position under the menu button
 
     def __init__(self, pal: ConsolePalette = PHOSPHOR, parent=None):
@@ -77,6 +81,10 @@ class ConsoleTabStrip(QWidget):
         self._hover = -1                     # tab index, -2 = menu button
         self._hover_close = False
         self._scroll = 0                     # px scrolled to the left
+        self._press: tuple[int, QPoint] | None = None   # (tab, where) of a left press on a tab
+        self._drag = -1                      # tab being dragged, -1 = no drag
+        self._drag_dx = 0                    # cursor x minus the dragged tab's left edge at the press
+        self._drag_x = 0                     # current cursor x while dragging
         self.setFixedHeight(HEIGHT)
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
@@ -106,6 +114,26 @@ class ConsoleTabStrip(QWidget):
             self._hover = -1
             self._clamp_scroll()
             self.update()
+
+    def move_tab(self, src: int, dst: int) -> bool:
+        """Move tab ``src`` to index ``dst``; the current tab stays current.  Emits ``moved``."""
+        n = len(self.tabs)
+        if not (0 <= src < n and 0 <= dst < n) or src == dst:
+            return False
+        cur = self.tabs[self.current] if 0 <= self.current < n else None
+        self.tabs.insert(dst, self.tabs.pop(src))
+        if cur is not None:
+            self.current = self.tabs.index(cur)
+        if self._drag == src:
+            self._drag = dst
+        self._hover = -1
+        self._reveal(dst)
+        self.update()
+        self.moved.emit(src, dst)
+        return True
+
+    def dragging(self) -> bool:
+        return self._drag >= 0
 
     def set_current(self, i: int) -> None:
         if 0 <= i < len(self.tabs):
@@ -297,10 +325,17 @@ class ConsoleTabStrip(QWidget):
         p.setClipRect(vis)
         rects = self.tab_rects()
         now = time.monotonic()
-        for i, (tab, r) in enumerate(zip(self.tabs, rects)):
-            if not self._shown(r):
+        order = [i for i in range(len(self.tabs)) if i != self._drag]
+        if 0 <= self._drag < len(rects):                               # the dragged tab: under the cursor, on top
+            r = rects[self._drag]
+            left = max(vis.left(), min(self._drag_x - self._drag_dx, vis.right() + 1 - r.width()))
+            rects[self._drag] = QRect(left, 0, r.width(), HEIGHT)
+            order.append(self._drag)
+        for i in order:
+            tab, r = self.tabs[i], rects[i]
+            if i != self._drag and not self._shown(r):
                 continue
-            active, hover = i == self.current, i == self._hover
+            active, hover = i == self.current, i == self._hover and self._drag < 0
             if active:
                 p.fillRect(r, QColor(pal.well))                              # merges with the terminal
                 p.fillRect(r.x(), 0, r.width(), 2,
@@ -391,7 +426,20 @@ class ConsoleTabStrip(QWidget):
 
     # ------------------------------------------------------------------ events
     def mouseMoveEvent(self, ev):
-        i, on_close = self._hit(ev.position().toPoint())
+        pos = ev.position().toPoint()
+        if self._press is not None and ev.buttons() & Qt.LeftButton:
+            src, at = self._press
+            if self._drag < 0 and abs(pos.x() - at.x()) >= QApplication.startDragDistance() \
+                    and 0 <= src < len(self.tabs) and len(self.tabs) > 1:
+                self._drag = src
+                self._drag_dx = at.x() - self.tab_rects()[src].left()
+                self.setCursor(Qt.ClosedHandCursor)
+            if self._drag >= 0:
+                self._drag_x = pos.x()
+                self._drag_to(pos.x())
+                self.update()
+                return
+        i, on_close = self._hit(pos)
         if (i, on_close) != (self._hover, self._hover_close):
             self._hover, self._hover_close = i, on_close
             self.update()
@@ -401,10 +449,35 @@ class ConsoleTabStrip(QWidget):
             self._hover, self._hover_close = -1, False
             self.update()
 
+    def _drag_to(self, x: int) -> None:
+        """Swap the dragged tab with a neighbour once the dragged tab's edge passes that neighbour's middle."""
+        for _ in range(len(self.tabs)):                  # a fast drag may pass several tabs at once
+            rects = self.tab_rects()
+            i = self._drag
+            left = x - self._drag_dx
+            right = left + rects[i].width()
+            if i + 1 < len(rects) and right > rects[i + 1].center().x():
+                self.move_tab(i, i + 1)
+            elif i > 0 and left < rects[i - 1].center().x():
+                self.move_tab(i, i - 1)
+            else:
+                break
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        was_drag = self._drag >= 0
+        self._press, self._drag = None, -1
+        if was_drag:
+            self.unsetCursor()
+            self._hover, self._hover_close = self._hit(ev.position().toPoint())
+            self.update()
+
     def mousePressEvent(self, ev):
         if ev.button() != Qt.LeftButton:
             return
         i, on_close = self._hit(ev.position().toPoint())
+        self._press = (i, ev.position().toPoint()) if i >= 0 and not on_close else None
         if i == -2:
             mr = self._menu_rect()
             self.menu_requested.emit(self.mapToGlobal(QPoint(mr.right() + 1, mr.bottom())))

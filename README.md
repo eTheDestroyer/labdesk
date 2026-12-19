@@ -485,7 +485,8 @@ recoloured terminal program: no toolbar and no menu bar, just three parts.
   The dot in a tab shows the *session* (not the device's health), by shape: a hollow ring = started, waiting for
   output; a solid dot = live; a ring with a slash = ended (red only when it failed). A tab whose device printed
   something while you were elsewhere gets a brighter label. Close a tab with its ✕ (a live one asks first), switch
-  with **Ctrl+PgUp / Ctrl+PgDn** or **Ctrl+Tab**. The window title is `R1 - <lab> - LabDesk console`.
+  with **Ctrl+PgUp / Ctrl+PgDn** or **Ctrl+Tab**. Change the order by dragging a tab sideways, with
+  **Ctrl+Shift+PgUp / Ctrl+Shift+PgDn**, or with *Move tab left / right* in the console menu. The window title is `R1 - <lab> - LabDesk console`.
   With more tabs than fit, the tabs first shrink (long names are shortened in the middle; the tooltip and the
   window title have the full name), then the strip scrolls one whole tab at a time: mouse wheel over the strip,
   or click the `‹` / `›` at its ends.
@@ -609,6 +610,7 @@ labdesk_app/
   parsers/ios_l2.py     IOSvL2 switching parsers (VLANs, trunks, STP, MAC, CDP, EtherChannel, LACP, PAgP)
   etherchannel.py       EtherChannel mode rules, IOS command generation, day-0 patching (pure)
   show_scripts.py       per-device show scripts: read-only validation, show-scripts.json, suggestions from live facts
+  probe_settings.py     probe intervals, protocol groups, per-device overrides, custom show commands (pure)
   accounts.py           on-device accounts from IOS / Junos / FortiOS configs: encrypted (scheme) or plain text (pure)
   probe/creds.py        device-creds file: per-node / default login, atomic 0600 writer
   ui/                   main_window, canvas, graphics (vector vendor icons), dialogs, hovercard (+ hovercard_model), worker (thread pool)
@@ -775,6 +777,27 @@ Probing uses short read-only bursts on the CML console line. Probing pauses whil
 for that node is open; meanwhile interface addresses typed in that console are read from CML's console log
 (REST, passive) so the subnet labels stay live. Optional logins and enable secrets go in
 `~/.config/labdesk/device-creds` (mode 0600; right-click ▸ *Credentials…* writes it).
+
+### Probe settings (View ▸ *Probe settings…*, or right-click a device ▸ *Probe settings for R1…*)
+
+* **Intervals** - FAST (default 15 s: interfaces, OSPF, HSRP/VRRP, BGP, default route), SLOW (60 s: descriptions,
+  `show ip protocols`, connected routes, MAC table, your own commands) and the running-config re-read (600 s).
+  Clamped: FAST ≥ 5 s, SLOW never faster than FAST, running-config ≥ 60 s.
+* **Protocols** - switch off what the lab does not use so each burst on the slow serial console is shorter:
+  OSPF, BGP, HSRP / VRRP, DMVPN, Default route, Running-config, EtherChannel, Switching (L2), MAC table and CDP.
+  *Interfaces* is always read (link state depends on it). A switched-off protocol is simply not read again; what
+  was read before stays shown (last known).
+* **Custom commands** - your own read-only show commands per vendor (and per device): Cisco IOS `show …`, optionally
+  piped to `include` / `exclude` / `begin` / `section` (nothing else, no `;`); Juniper a plain `show …` (the vJunos
+  collector's read-only check). Cisco commands ride with the SLOW reads; their output (secrets redacted) is in
+  the inspector's **Custom** tab.
+* **Per device** - probing on/off (off: the device shows *probing off* and is never read in the background), own
+  intervals, own protocol set, own commands. Devices are keyed by label like device-creds (`R1`, `CORE_SW_1`), so
+  the settings survive a lab rebuild.
+
+Saved in `~/.config/labdesk/probe-settings.json` (mode 0600, atomic; `$LABDESK_PROBE_SETTINGS` overrides the path).
+Save applies at once - devices whose settings changed are read again right away - and a file changed on disk
+is picked up at the next poll.
 
 ## PE Hub-Spoke HSRP lab (Juniper PE + Cisco hub / HSRP spokes)
 

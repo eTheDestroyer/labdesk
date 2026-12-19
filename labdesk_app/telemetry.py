@@ -18,7 +18,10 @@ D2 cadence (per router):
   SLOW   every 60 s : interface descriptions, 'show ip protocols' (passive ifaces, RID), connected routes
   CONFIG on demand, once after learning when privilege 15 is available without typing a secret,
          after a SYS-5-CONFIG_I syslog, and every 10 min : show running-config (redacted)
-Facts older than FRESH_S (2 x FAST) are not trusted (link side -> UNKNOWN, glyphs fade).
+Display holds the LAST-KNOWN state: a fact keeps showing what the last successful read said until a newer
+read changes it (a late or failed probe changes nothing on the canvas; ages stay in tooltips / cards).
+Facts are dropped only when the node stops, so a stopped node never shows old state.  FRESH_S (2 x FAST)
+is kept as the age at which a read is called 'late' in words only.
 
 See docs/telemetry_model.md for the exact public model.
 """
@@ -38,6 +41,7 @@ from typing import Callable
 
 from . import accounts as accounts_mod
 from . import config, plat
+from . import probe_settings as PS
 from .catalog import BY_KEY, type_for_cml_node
 from .cml_api import CMLError
 from .facts import (DOWN_KINDS, EC_CMDS, L2_CMDS, MANAGED_SWITCH_DEFS, ROLE_WORDS, STP_MODE_LABELS, AddrInfo, CollectorState,
@@ -61,7 +65,8 @@ FAST_S = 15.0
 SLOW_S = 60.0
 CONFIG_S = 600.0
 FRESH_S = 2 * FAST_S + 15.0          # 45 s: 2 x FAST + burst/queue grace (serial console ~400 B/s)
-FADE_FACTOR = 3                      # other CLI overlays fade at 3x their tier interval
+FADE_FACTOR = 3                      # (unused for display since last-known hold; kept for callers)
+DISPLAY_FRESH_S = float("inf")       # display: the last read stays valid until a newer read replaces it
 MAX_PARALLEL_BURSTS = 3
 BURST_TIMEOUT_S = 20.0
 CONFIG_TIMEOUT_S = 45.0              # FAST + enable + show running-config: ~27 s measured live on IOSv
@@ -102,6 +107,26 @@ EC_SLOW_LACP = [EC_CMDS["lacp_internal"], EC_CMDS["lacp_neighbor"], EC_CMDS["lac
 EC_SLOW_PAGP = [EC_CMDS["pagp_internal"], EC_CMDS["pagp_neighbor"]]
 EC_SLOW_ANY = [EC_CMDS["load_balance"]]
 EC_EXTRA_TIMEOUT_S = 10.0
+CUSTOM_CMD_TIMEOUT_S = 5.0            # extra burst time per user-defined custom command (SLOW tier)
+
+# Probe settings (probe_settings.py): every IOS command above belongs to one user-facing group; a group the
+# user switched off is dropped from command_sets().  'interfaces' is always read (link state depends on it);
+# a command not listed here is always read.
+COMMAND_GROUPS = {
+    "show ip interface brief": "interfaces", P_IOS.IP_ADDR_CMD: "interfaces",
+    "show interfaces description": "interfaces", "show ip route connected": "interfaces",
+    "show interfaces status": "interfaces",
+    "show ip ospf interface brief": "ospf", "show ip ospf neighbor": "ospf", "show ip protocols": "ospf",
+    "show ip bgp summary": "bgp",
+    "show standby brief": "fhrp", "show vrrp brief": "fhrp",
+    P_IOS.DMVPN_CMD: "dmvpn",
+    "show ip route 0.0.0.0": "default_route", "show ip cef 0.0.0.0/0": "default_route",
+    "show running-config": "config",
+    **{c: "etherchannel" for c in EC_CMDS.values()},
+    "show interfaces trunk": "l2", "show spanning-tree": "l2", "show vlan brief": "l2", L2_CMDS["tc"]: "l2",
+    "show spanning-tree summary": "l2",
+    "show mac address-table count": "mac", "show mac address-table dynamic": "mac", "show cdp neighbors": "mac",
+}
 
 IOS_PARSERS = {
     "show ip interface brief": P_IOS.parse_ip_int_brief,
@@ -149,17 +174,59 @@ JUNOS_COMMANDS = {
 }
 JUNOS_MAC_CMD = 'show interfaces ge-* | match "Physical interface|Current address"'
 JUNOS_AS_CMD = "show configuration routing-options autonomous-system | display json"
-JUNOS_LIVE = {          # what the wired vJunos collector actually runs (read-only, ~1.5 s over SSH)
-    "fast": ["show interfaces terse | display json", "show bgp summary | display json",
-             "show route 0.0.0.0/0 exact | display json", "show ospf neighbor | display json", JUNOS_MAC_CMD],
-    "slow": [JUNOS_AS_CMD] + accounts_mod.JUNOS_ACCOUNT_CMDS,
+JUNOS_IFACE_CMD = "show interfaces terse | display json"
+JUNOS_OSPF_IF_CMD = "show ospf interface detail | display json"
+JUNOS_VRRP_CMD = "show vrrp summary | display json"
+JUNOS_DESC_CMD = "show interfaces descriptions | display json"
+JUNOS_VERSION_CMD = "show version | display json"
+JUNOS_RID_CMD = "show route instance master detail | display json"
+JUNOS_CONFIG_CMD = "show configuration | display set"           # = facts.JUNOS_CONFIG_CMD
+JUNOS_ROUTE_CMD = "show route"                                   # Inspector Routing tab (on demand, text)
+JUNOS_LIVE = {          # what the wired vJunos collector actually runs (read-only, ~1.5 s over SSH; R6 measured)
+    "fast": [JUNOS_IFACE_CMD, "show bgp summary | display json", "show route 0.0.0.0/0 exact | display json",
+             "show ospf neighbor | display json", JUNOS_OSPF_IF_CMD, JUNOS_VRRP_CMD, JUNOS_MAC_CMD],
+    "slow": [JUNOS_VERSION_CMD, JUNOS_RID_CMD, JUNOS_DESC_CMD, JUNOS_AS_CMD] + accounts_mod.JUNOS_ACCOUNT_CMDS,
+    "config": [JUNOS_CONFIG_CMD],
 }
 JUNOS_PARSERS = {
-    "show interfaces terse | display json": P_JUNOS.parse_interfaces_terse_json,
+    JUNOS_IFACE_CMD: P_JUNOS.parse_interfaces_terse_json,
     "show bgp summary | display json": P_JUNOS.parse_bgp_summary_json,
     "show route 0.0.0.0/0 exact | display json": P_JUNOS.parse_default_route,
     "show ospf neighbor | display json": P_JUNOS.parse_ospf_neighbors_json,
+    JUNOS_OSPF_IF_CMD: P_JUNOS.parse_ospf_interface_json,
+    JUNOS_VRRP_CMD: P_JUNOS.parse_vrrp_summary_json,
+    JUNOS_DESC_CMD: P_JUNOS.parse_interface_descriptions_json,
+    JUNOS_VERSION_CMD: P_JUNOS.parse_version_json,
+    JUNOS_RID_CMD: P_JUNOS.parse_route_instance_json,
+    JUNOS_CONFIG_CMD: P_JUNOS.parse_config_set,
 }
+# probe_settings groups of the Junos commands (same ids as COMMAND_GROUPS; a command not listed is always read)
+JUNOS_COMMAND_GROUPS = {
+    JUNOS_IFACE_CMD: "interfaces", JUNOS_DESC_CMD: "interfaces", JUNOS_MAC_CMD: "interfaces",
+    "show ospf neighbor | display json": "ospf", JUNOS_OSPF_IF_CMD: "ospf", JUNOS_RID_CMD: "ospf",
+    "show bgp summary | display json": "bgp", JUNOS_AS_CMD: "bgp",
+    JUNOS_VRRP_CMD: "fhrp",
+    "show route 0.0.0.0/0 exact | display json": "default_route",
+    JUNOS_CONFIG_CMD: "config",
+}
+
+
+def junos_command_sets(n: "TopoNode | None" = None, nf: NodeFacts | None = None,
+                       settings: "PS.ProbeSettings | None" = None) -> tuple[list[str], list[str], list[str]]:
+    """(FAST, SLOW, CONFIG) command lists of the host-KVM vJunos collector - the ONE place they are built.
+    Probe settings: commands of a protocol group that is off are dropped, the user's own Junos show commands
+    ride at the end of SLOW."""
+    fast, slow, config = list(JUNOS_LIVE["fast"]), list(JUNOS_LIVE["slow"]), list(JUNOS_LIVE["config"])
+    if settings is None:
+        return fast, slow, config
+    label = n.label if n is not None else None
+    eff = PS.effective(settings, label)
+
+    def keep(c):
+        return JUNOS_COMMAND_GROUPS.get(c, "interfaces") in eff.groups
+    fast, slow, config = [c for c in fast if keep(c)], [c for c in slow if keep(c)], [c for c in config if keep(c)]
+    slow += [c for c in PS.custom_commands(settings, "juniper", label) if c not in fast + slow + config]
+    return fast, slow, config
 FORTIOS_COMMANDS = {
     "fast": ["get system interface physical", "get router info ospf neighbor", "get router info bgp summary",
              "get router info vrrp"],
@@ -271,6 +338,9 @@ class NodeTelemetry:
     accounts: object = None
     accounts_age_s: float | None = None
     accounts_note: str = ""
+    # the user's own show commands (Probe settings ▸ Custom commands), in the configured order:
+    # command -> (REDACTED output or None = not read yet, age in seconds or None)
+    custom: dict[str, tuple[str | None, float | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -518,6 +588,12 @@ class TelemetryEngine:
         self.kvm_mgmt: dict[str, str] = {}          # node key -> management IP (state.json mgmt / kvm.mgmt_ip)
         self.junos_runner: Callable | None = None   # tests: (host, user, password, cmds, timeout) -> JunosBurst
         self.junos_creds: Callable | None = None    # tests: label -> (user, password, source)
+        # user probe settings (probe_settings.py): intervals, protocol groups, per-device overrides, custom
+        # commands.  Replaced as a whole (never mutated): set_probe_settings() from the UI, or re-read by update()
+        # when the file changes on disk.
+        self.probe_settings_path: Path | None = None          # None: probe_settings.settings_path()
+        self._ps_mtime = PS.mtime(self.probe_settings_path)
+        self.probe_settings: PS.ProbeSettings = PS.load(self.probe_settings_path)
         import atexit
         import weakref
         ref = weakref.ref(self)
@@ -573,6 +649,75 @@ class TelemetryEngine:
     def set_probe_while_open(self, node_key: str, on: bool) -> None:
         (self.probe_while_open.add if on else self.probe_while_open.discard)(node_key)
 
+    # ------------------------------------------------------------- probe settings (probe_settings.py)
+    def set_probe_settings(self, ps: PS.ProbeSettings, kick: bool = True) -> list[str]:
+        """Use new probe settings now (the 'Probe settings…' dialog saved them).  Nodes whose effective settings
+        changed are read again right away (FAST + SLOW, so new custom commands show at once).  Returns the
+        node keys that were kicked."""
+        with self._lock:
+            old = self.probe_settings
+            self.probe_settings = ps
+            self._ps_mtime = PS.mtime(self.probe_settings_path)
+            topo = self.topo
+            changed = []
+            for nk, n in (topo.nodes.items() if topo else ()):
+                if PS.effective(old, n.label) != PS.effective(ps, n.label) or \
+                        PS.custom_commands(old, n.vendor, n.label) != PS.custom_commands(ps, n.vendor, n.label):
+                    changed.append(nk)
+            if kick:
+                for nk in changed:
+                    s = self.sched.get(nk)
+                    if s is not None:
+                        s.next_fast = s.next_slow = 0.0
+                        s.failures = 0
+        if changed:
+            self._event("PROBE", "probe", "info", "probe settings changed: "
+                        + ", ".join(sorted(self._label(k) for k in changed)), changed)
+        return changed
+
+    def _reload_probe_settings(self) -> None:
+        """Pick up a probe-settings.json changed on disk (another LabDesk window, a hand edit)."""
+        mt = PS.mtime(self.probe_settings_path)
+        if mt != self._ps_mtime:
+            self.set_probe_settings(PS.load(self.probe_settings_path))
+
+    def _node_label(self, nk: str) -> str | None:
+        topo = self.topo
+        n = topo.nodes.get(nk) if topo else None
+        return n.label if n is not None else None
+
+    def _intervals(self, nk: str) -> tuple[float, float, float]:
+        """(fast, slow, config) seconds for node ``nk`` (per-device override, else global, else FAST_S / SLOW_S /
+        CONFIG_S)."""
+        return PS.intervals(self.probe_settings, self._node_label(nk))
+
+    def _probe_enabled(self, nk: str) -> bool:
+        """False when the user switched probing off for this device (Probe settings ▸ Per device)."""
+        return PS.probing_enabled(self.probe_settings, self._node_label(nk))
+
+    def _custom_cmds(self, nk: str, vendor: str | None = None) -> list[str]:
+        """The user's own show commands for node ``nk`` (vendor defaults to the node's)."""
+        topo = self.topo
+        n = topo.nodes.get(nk) if topo else None
+        if n is None:
+            return []
+        return PS.custom_commands(self.probe_settings, vendor or n.vendor, n.label)
+
+    def _store_custom(self, nk: str, outputs: dict, now: float, vendor: str = "cisco") -> None:
+        """Keep the REDACTED output of each custom command that answered (``outputs``: command -> text or None;
+        None = not read, the last-known output stays)."""
+        secrets = self._secret_values()
+        with self._lock:
+            nf = self.facts.get(nk)
+            if nf is None:
+                n = self.topo.nodes.get(nk) if self.topo else None
+                if n is None:
+                    return
+                nf = self.facts[nk] = NodeFacts(nk, n.label, n.vendor)
+            for c, text in outputs.items():
+                if text is not None:
+                    nf.custom[c] = Fact(redact_values(redact(text, vendor), secrets), now)
+
     def set_traffic_layer(self, on: bool) -> None:
         self.traffic_layer = bool(on)
         self._next_traffic = 0.0
@@ -603,6 +748,7 @@ class TelemetryEngine:
     def update(self, topo: Topology, lab_id: str, console_keys: dict[str, str] | None = None,
                full_snapshot: bool = False) -> TelemetryView:
         now = self.now()
+        self._reload_probe_settings()
         with self._lock:
             if lab_id != self.lab_id:
                 self.reset(lab_id)
@@ -688,6 +834,8 @@ class TelemetryEngine:
         for nk, n in topo.nodes.items():
             if not n.collected or not n.booted:
                 continue
+            if not PS.probing_enabled(self.probe_settings, n.label):
+                continue                                   # Probe settings: probing off for this device
             if nk.startswith("kvm:"):
                 if n.vendor == "juniper" and self.kvm_mgmt.get(nk):
                     with self._lock:
@@ -699,7 +847,8 @@ class TelemetryEngine:
                     self._ensure_pool()
                     self._pool.submit(lambda nk=nk, slow=slow: self._run_junos(nk, slow))
                 continue                                   # FortiOS: no live collector yet
-            fast_cmds, slow_cmds = command_sets(n, self.facts.get(nk))
+            ps = self.probe_settings
+            fast_cmds, slow_cmds = command_sets(n, self.facts.get(nk), ps)
             with self._lock:
                 s = self.sched.setdefault(nk, _Sched())
                 if s.running or s.user_waiting or self._paused(nk):
@@ -707,7 +856,8 @@ class TelemetryEngine:
                 if not self.console_uuid.get(nk):
                     continue
                 cmds, tier = [], []
-                if s.learned and s.config_wanted and now >= s.next_config:
+                if s.learned and s.config_wanted and now >= s.next_config and \
+                        PS.group_enabled(ps, n.label, "config"):
                     tier = ["config"]
                 elif now >= s.next_fast:
                     cmds += fast_cmds
@@ -732,13 +882,16 @@ class TelemetryEngine:
                 return
             try:
                 n = self.topo.nodes.get(nk) if self.topo else None
-                fast_cmds = command_sets(n, self.facts.get(nk))[0] if n is not None else IOS_FAST
+                fast_cmds = command_sets(n, self.facts.get(nk), self.probe_settings)[0] if n is not None else IOS_FAST
                 if "config" in tiers:
                     # FAST rides along so facts never lapse while the slow config read runs
                     self._burst(nk, fast_cmds + IOS_CONFIG, timeout=CONFIG_TIMEOUT_S + _extra_timeout(n, self.facts.get(nk)),
                                 tiers=["fast", "config"])
                 else:
-                    self._burst(nk, cmds, timeout=BURST_TIMEOUT_S + _extra_timeout(n, self.facts.get(nk)), tiers=tiers)
+                    custom = set(self._custom_cmds(nk, "cisco"))
+                    extra = CUSTOM_CMD_TIMEOUT_S * sum(1 for c in cmds if c in custom)
+                    self._burst(nk, cmds, timeout=BURST_TIMEOUT_S + _extra_timeout(n, self.facts.get(nk)) + extra,
+                                tiers=tiers)
             finally:
                 lock.release()
         finally:
@@ -806,16 +959,17 @@ class TelemetryEngine:
         if res.status in (BurstStatus.OK, BurstStatus.PARTIAL):
             self._merge(nk, n, res, now, tiers)
             s.failures = 0 if res.status == BurstStatus.OK else s.failures + 1
+            fast_s, slow_s, config_s = self._intervals(nk)
             if "fast" in tiers:
-                s.next_fast = started + FAST_S
+                s.next_fast = started + fast_s
             if "slow" in tiers:
-                s.next_slow = started + SLOW_S
+                s.next_slow = started + slow_s
             if nk in self._ec_rescan:
                 self._ec_rescan.discard(nk)
                 s.next_slow = 0.0
                 s.next_fast = min(s.next_fast, now + 1.0)
             if "config" in tiers:
-                s.next_config = started + CONFIG_S
+                s.next_config = started + config_s
                 s.config_wanted = False
             if res.mode_found == "priv":
                 s.priv_seen = True
@@ -827,14 +981,15 @@ class TelemetryEngine:
                     s.config_wanted = True
                     s.next_config = now + 5.0 + 12.0 * (sorted(self.sched).index(nk) if nk in self.sched else 0)
             if res.status == BurstStatus.PARTIAL:
-                s.next_fast = now + min(BACKOFF_MAX_S, FAST_S * (2 ** min(s.failures, 3)))
+                s.next_fast = now + min(max(BACKOFF_MAX_S, fast_s), fast_s * (2 ** min(s.failures, 3)))
         else:
             self._burst_failed(nk, s, res.reason, now, res.status)
         return res
 
     def _burst_failed(self, nk, s: _Sched, reason: str, now: float, status: str = BurstStatus.ERROR):
         s.failures += 1
-        delay = min(BACKOFF_MAX_S, FAST_S * (2 ** min(s.failures, 4)))
+        fast_s = self._intervals(nk)[0]
+        delay = min(max(BACKOFF_MAX_S, fast_s), fast_s * (2 ** min(s.failures, 4)))
         s.next_fast = now + delay
         with self._lock:
             n = self.topo.nodes.get(nk) if self.topo else None
@@ -862,37 +1017,88 @@ class TelemetryEngine:
                 except Exception:
                     pass
 
-    def _junos_burst(self, nk: str, slow: bool) -> None:
+    JUNOS_NO_LOGIN = "no Junos login saved (device-creds or JUNOS_ADMIN_* in cml-credentials.env)"
+
+    def _is_junos(self, nk: str) -> bool:
+        n = self.topo.nodes.get(nk) if self.topo else None
+        return nk.startswith("kvm:") and n is not None and n.vendor == "juniper"
+
+    def _junos_login(self, n: TopoNode) -> tuple[str | None, str | None]:
+        """(user, password) for a vJunos (never logged)."""
         from .probe import junos_ssh as JS
+        if self.junos_creds is not None:
+            user, pw, _src = self.junos_creds(n.label)
+            return user, pw
+        try:
+            det = creds_mod.load_detail(n.label)
+        except Exception:  # noqa: BLE001
+            det = None
+        user, pw, _src = JS.junos_creds(n.label, det)
+        return user, pw
+
+    def _junos_run(self, nk: str, n: TopoNode, host: str, user: str, pw: str, cmds: list[str], timeout: float):
+        """One read-only SSH burst (every command re-checked by junos_ssh.check_read_only, whatever the runner)."""
+        from .probe import junos_ssh as JS
+        cmds = [JS.check_read_only(c) for c in cmds]
+        runner = self.junos_runner or (lambda h, u, p, c, t: JS.run_junos_burst(h, u, p, c, timeout=t))
+        res = runner(host, user, pw, cmds, timeout)
+        return res
+
+    def _junos_reschedule(self, nk: str, s: _Sched, started: float, tiers: list[str], now: float) -> None:
+        """The ONE place the vJunos cadence is set (``tiers``: 'fast' / 'slow' / 'config' read, 'learned' = first
+        successful read).  probe_settings hook: ``fast_s, slow_s, config_s = self._intervals(nk)``."""
+        fast_s, slow_s, config_s = self._intervals(nk)
+        with self._lock:
+            if "fast" in tiers:
+                s.next_fast = started + fast_s
+            if "slow" in tiers:
+                s.next_slow = started + slow_s
+            if "config" in tiers:
+                s.next_config, s.config_wanted = started + config_s, False
+            if "learned" in tiers:                 # CONFIG once after the first read: rides the next burst
+                s.learned, s.config_wanted, s.next_config = True, True, now
+
+    def _junos_burst(self, nk: str, slow: bool) -> None:
         topo = self.topo
         n = topo.nodes.get(nk) if topo else None
         host = self.kvm_mgmt.get(nk)
         if n is None or not host:
             return
         s = self.sched.setdefault(nk, _Sched())
-        if self.junos_creds is not None:
-            user, pw, _src = self.junos_creds(n.label)
-        else:
-            try:
-                det = creds_mod.load_detail(n.label)
-            except Exception:  # noqa: BLE001
-                det = None
-            user, pw, _src = JS.junos_creds(n.label, det)
+        user, pw = self._junos_login(n)
         if not user or not pw:
             with self._lock:
                 nf = self.facts.setdefault(nk, NodeFacts(nk, n.label, n.vendor))
                 nf.collector_state = CollectorState.NEEDS_CREDENTIALS
-                nf.collector_detail = "no Junos login saved (device-creds or JUNOS_ADMIN_* in cml-credentials.env)"
-            s.next_fast = self.now() + FAST_S
+                nf.collector_detail = self.JUNOS_NO_LOGIN
+            self._junos_reschedule(nk, s, self.now(), ["fast"], self.now())
             return
-        cmds = list(JUNOS_LIVE["fast"]) + (list(JUNOS_LIVE["slow"]) if slow else [])
+        fast_cmds, slow_cmds, config_cmds = junos_command_sets(n, self.facts.get(nk), self.probe_settings)
+        custom = [c for c in self._custom_cmds(nk, "juniper") if c in slow_cmds]
         started = self.now()
-        runner = self.junos_runner or (lambda h, u, p, c, t: JS.run_junos_burst(h, u, p, c, timeout=t))
-        res = runner(host, user, pw, cmds, BURST_TIMEOUT_S)
+        with self._lock:
+            config = bool(config_cmds) and s.learned and s.config_wanted and started >= s.next_config
+        tiers = ["fast"] + (["slow"] if slow else []) + (["config"] if config else [])
+        cmds = fast_cmds + (slow_cmds if slow else []) + (config_cmds if config else [])
+        res = self._junos_run(nk, n, host, user, pw, cmds, BURST_TIMEOUT_S + (10.0 if config else 0.0))
         now = self.now()
         if not res.ok and not res.outputs:
             self._burst_failed(nk, s, res.reason or "ssh failed", now)
             return
+        if config and not any(res.outputs.get(c) is not None and res.outputs[c].text is not None
+                              for c in config_cmds):
+            tiers.remove("config")                 # not read (timeout): stays wanted for the next burst
+        if slow and custom:
+            self._store_custom(nk, {c: res.outputs[c].text for c in custom if c in res.outputs}, now, "juniper")
+        self._junos_merge(nk, n, res, now)
+        self._junos_reschedule(nk, s, started, tiers + ([] if s.learned else ["learned"]), now)
+
+    def _junos_merge(self, nk: str, n: TopoNode, res, now: float) -> None:
+        """Parse one vJunos burst (background or on demand) into the node's facts + events."""
+        from .probe import junos_ssh as JS
+        cfg_out = res.outputs.get(JUNOS_CONFIG_CMD)
+        cfg_text = redact_values(redact(cfg_out.text, "juniper"), self._secret_values()) \
+            if cfg_out is not None and cfg_out.text is not None else None
         parsed = {}
         for c, out in res.outputs.items():
             fn = JUNOS_PARSERS.get(c)
@@ -903,7 +1109,11 @@ class TelemetryEngine:
             if nf is None:
                 nf = self.facts[nk] = NodeFacts(nk, n.label, n.vendor)
             before = _proto_snapshot(nf)
-            junos_facts_update(nf, parsed, now)
+            junos_facts_update(nf, parsed, now, config_text=cfg_text)
+            cfg_ok = parsed.get(JUNOS_CONFIG_CMD)
+            if cfg_ok is not None and cfg_ok.ok:          # on-device accounts from the config, as IOS does
+                nf.accounts = Fact(accounts_mod.parse_junos_accounts(cfg_out.text), now)
+                nf.accounts_note = ""
             mac_out = res.outputs.get(JUNOS_MAC_CMD)
             if mac_out is not None and mac_out.text is not None:
                 nf.iface_macs = Fact(JS.parse_iface_macs(mac_out.text), now)
@@ -913,18 +1123,16 @@ class TelemetryEngine:
             if nf.bgp is not None and nf.junos_local_as is not None and nf.bgp.value.local_as is None:
                 nf.bgp.value.local_as = nf.junos_local_as.value
             acc = [res.outputs.get(c) for c in accounts_mod.JUNOS_ACCOUNT_CMDS]
-            if slow and all(a is not None and a.text is not None for a in acc):
+            if all(a is not None and a.text is not None for a in acc):
                 nf.accounts = Fact(accounts_mod.parse_junos_accounts("\n".join(a.text for a in acc)), now)
                 nf.accounts_note = ""
             nf.last_burst_ts = now
             nf.collector_state = CollectorState.OK if res.ok else CollectorState.ERROR
             nf.collector_detail = "" if res.ok else (res.reason or "partial read")
             after = _proto_snapshot(nf)
-        s.failures = 0
-        s.learned = True
-        s.next_fast = started + FAST_S
-        if slow:
-            s.next_slow = started + SLOW_S
+            s = self.sched.get(nk)
+            if s is not None:
+                s.failures = 0
         self._proto_diff_events(nk, n.label, before, after, now)
         self._addr_events(nk, n.label)
 
@@ -1011,6 +1219,9 @@ class TelemetryEngine:
                 nf.collector_detail = res.reason
             after = _proto_snapshot(nf)
             l2_after = _l2_snapshot(nf) if switch else None
+        custom = self._custom_cmds(nk, "cisco")
+        if custom:
+            self._store_custom(nk, {c: res.outputs[c].text for c in custom if c in res.outputs}, now, "cisco")
         self._syslog_events(nk, n.label, res.syslog, now)
         self._proto_diff_events(nk, n.label, before, after, now)
         self._addr_events(nk, n.label)
@@ -1599,9 +1810,13 @@ class TelemetryEngine:
         """'Probe now (output appears in your console)': one FAST+SLOW burst even if paused."""
         self.one_shot.add(node_key)
         n = self.topo.nodes.get(node_key) if self.topo else None
-        fast_cmds, slow_cmds = command_sets(n, self.facts.get(node_key)) if n is not None else (IOS_FAST, IOS_SLOW)
+        fast_cmds, slow_cmds = command_sets(n, self.facts.get(node_key), self.probe_settings) if n is not None \
+            else (IOS_FAST, IOS_SLOW)
+        custom = set(self._custom_cmds(node_key, "cisco"))
         try:
-            r = self._user_burst(node_key, fast_cmds + slow_cmds, BURST_TIMEOUT_S)
+            r = self._user_burst(node_key, fast_cmds + slow_cmds,
+                                 BURST_TIMEOUT_S + CUSTOM_CMD_TIMEOUT_S * len(custom & set(slow_cmds)),
+                                 tiers=["fast", "slow"])
         finally:
             self.one_shot.discard(node_key)
         if isinstance(r, ActionResult):
@@ -1638,7 +1853,66 @@ class TelemetryEngine:
                             {"status": r.status, "failed": failed, "rejected": errors,
                              "outputs": {c: o.text for c, o in r.outputs.items()}})
 
+    def want_config(self, node_key: str, max_age: float = 30.0) -> str:
+        """Hover on a router: make sure the running-config shown is the latest.  Asks the scheduler for a
+        config read now when the stored one is older than ``max_age`` (no extra read while one is pending).
+        Returns 'fresh' (stored copy is recent), 'reading' (a read is queued or running) or 'unavailable'
+        (the router is not being read yet)."""
+        now = self.now()
+        with self._lock:
+            s = self.sched.get(node_key)
+            nf = self.facts.get(node_key)
+            have = nf is not None and nf.config is not None
+            if have and nf.config.age(now) <= max_age:
+                return "fresh"
+            if s is None or not s.learned:
+                return "unavailable"
+            lbl = self._node_label(node_key)
+            if not PS.probing_enabled(self.probe_settings, lbl) or \
+                    not PS.group_enabled(self.probe_settings, lbl, "config"):
+                return "unavailable"                  # Probe settings: not read in the background
+            if not s.config_wanted or s.next_config > now:
+                s.config_wanted, s.next_config = True, now
+            if node_key.startswith("kvm:"):           # vJunos: config rides the next SSH burst - start it now
+                s.next_fast = min(s.next_fast, now)
+            return "reading"
+
+    def _junos_user_read(self, nk: str, cmds: list[str], timeout: float = BURST_TIMEOUT_S):
+        """On-demand read-only SSH read of a vJunos (Inspector Config / Routing): JunosBurst or ActionResult."""
+        from .probe import junos_ssh as JS
+        n = self.topo.nodes.get(nk) if self.topo else None
+        if n is None or not n.collected or not n.booted:
+            return ActionResult(False, "not a running router")
+        host = self.kvm_mgmt.get(nk)
+        if not host:
+            return ActionResult(False, "no management IP saved for the Juniper collector")
+        user, pw = self._junos_login(n)
+        if not user or not pw:
+            return ActionResult(False, self.JUNOS_NO_LOGIN)
+        try:
+            res = self._junos_run(nk, n, host, user, pw, cmds, timeout)
+        except JS.JunosError as e:
+            return ActionResult(False, str(e))
+        if not res.ok and not res.outputs:
+            return ActionResult(False, res.reason or "ssh failed")
+        return res
+
     def refresh_config(self, node_key: str) -> ActionResult:
+        if self._is_junos(node_key):
+            started = self.now()
+            r = self._junos_user_read(node_key, list(JUNOS_LIVE["config"]), BURST_TIMEOUT_S + 10.0)
+            if isinstance(r, ActionResult):
+                return r
+            out = r.outputs.get(JUNOS_CONFIG_CMD)
+            if out is None or out.text is None:
+                return ActionResult(False, (out.error if out else None) or "no output")
+            n, t = self.topo.nodes.get(node_key), self.now()
+            self._junos_merge(node_key, n, r, t)
+            nf = self.facts.get(node_key)
+            if nf is None or nf.config is None or nf.config.ts != t:
+                return ActionResult(False, "configuration not understood")
+            self._junos_reschedule(node_key, self.sched.setdefault(node_key, _Sched()), started, ["config"], t)
+            return ActionResult(True, "config refreshed", {"text": nf.config.value.text})
         r = self._user_burst(node_key, IOS_CONFIG, CONFIG_TIMEOUT_S)
         if isinstance(r, ActionResult):
             return r
@@ -1650,7 +1924,16 @@ class TelemetryEngine:
                             {"text": nf.config.value.text if nf and nf.config else None})
 
     def route_table(self, node_key: str) -> ActionResult:
-        """Inspector Routing tab: the full 'show ip route', fetched on demand under the node lock."""
+        """Inspector Routing tab: the full 'show ip route' ('show route' on a vJunos, over SSH), on demand."""
+        if self._is_junos(node_key):
+            r = self._junos_user_read(node_key, [JUNOS_ROUTE_CMD])
+            if isinstance(r, ActionResult):
+                return r
+            out = r.outputs.get(JUNOS_ROUTE_CMD)
+            if out is None or out.text is None:
+                return ActionResult(False, (out.error if out else None) or "no output")
+            return ActionResult(True, "routing table read",
+                                {"text": redact_values(redact(out.text, "juniper"), self._secret_values())})
         cmd = "show ip route"
         r = self._user_burst(node_key, [cmd], BURST_TIMEOUT_S)
         if isinstance(r, ActionResult):
@@ -1804,7 +2087,7 @@ class TelemetryEngine:
             facts = dict(self.facts)
             topo = self._live_kvm_names(topo, facts)
             held = frozenset(nk for nk in topo.nodes if self._paused(nk))
-            join = join_facts(topo, facts, self.link_history, now, FRESH_S, self.verified_internet, VERIFY_TTL_S,
+            join = join_facts(topo, facts, self.link_history, now, DISPLAY_FRESH_S, self.verified_internet, VERIFY_TTL_S,
                               held)
             nodes = {nk: self._node_view(nk, n, topo, facts, join, now) for nk, n in topo.nodes.items()}
             self._link_events(topo, join, now)
@@ -1815,7 +2098,8 @@ class TelemetryEngine:
                            any(n.collector_state == CollectorState.OK for n in nodes.values()))
             return TelemetryView(now, self.lab_id or "", self.probing_enabled, nodes, join.links, join.segments,
                                  join.paths, dict(self.traffic), dict(self.conditions), self._seq,
-                                 dict(self.capabilities), join.rid_map, FRESH_S, show_notice, dict(join.bundles))
+                                 dict(self.capabilities), join.rid_map, DISPLAY_FRESH_S, show_notice,
+                                 dict(join.bundles))
 
     def _node_view(self, nk: str, n: TopoNode, topo: Topology, facts, join: JoinResult, now: float) -> NodeTelemetry:
         nf = facts.get(nk)
@@ -1828,6 +2112,8 @@ class TelemetryEngine:
             st = CollectorState.UNVERIFIED
         elif not self.probing_enabled:
             st = CollectorState.DISABLED
+        elif not PS.probing_enabled(self.probe_settings, n.label):
+            st = CollectorState.DISABLED              # Probe settings: probing off for this device
         elif self._paused(nk):
             st = CollectorState.PAUSED_CONSOLE
         elif nf is None or (nf.ifaces is None and nf.collector_state in (CollectorState.LEARNING, CollectorState.OK)):
@@ -1845,6 +2131,12 @@ class TelemetryEngine:
                                    if n.vendor == "juniper" else
                                    f"not read ({'FortiOS' if n.vendor == 'fortinet' else n.vendor} collector "
                                    "not wired yet)")
+        if st == CollectorState.DISABLED and self.probing_enabled:
+            nt.collector_detail = "probing off for this device (Probe settings)"
+        if n.collected and n.vendor in PS.VENDORS:
+            have = nf.custom if nf is not None else {}
+            nt.custom = {c: ((have[c].value, have[c].age(now)) if c in have else (None, None))
+                         for c in PS.custom_commands(self.probe_settings, n.vendor, n.label)}
         if nf is None:
             return nt
         # legend 'Freshness': age of the interface facts that drive link state (a ping/trace burst refreshes
@@ -1897,7 +2189,7 @@ class TelemetryEngine:
         nt.default_route = nf.default_route.value if nf.default_route else None
         nt.default_path = join.paths.get(nk)
         nt.chips = self._chips(nk, nf, nt, join, topo, now)
-        stale_fhrp = nf.fhrp is not None and nf.fhrp.age(now) > FRESH_S
+        stale_fhrp = False                               # last-known hold: no stale look on an old read
         nt.fhrp_badges = [FhrpBadge(g.proto, g.group, g.role, g.is_primary, short_iface(g.iface), g.vip, g.priority,
                                     f"{g.proto.value} group {g.group} on {short_iface(g.iface)}: {g.role}"
                                     f" (priority {g.priority}{', preempt' if g.preempt else ''}), virtual IP {g.vip}",
@@ -2204,9 +2496,26 @@ def _only_needs_secret(res) -> bool:
     return bool(failed) and all(o.error == "needs enable secret" for o in failed)
 
 
-def command_sets(n: TopoNode | None, nf: NodeFacts | None = None) -> tuple[list[str], list[str]]:
+def command_sets(n: TopoNode | None, nf: NodeFacts | None = None,
+                 settings: "PS.ProbeSettings | None" = None) -> tuple[list[str], list[str]]:
     """(FAST, SLOW) command lists for a collected node.  ``nf`` (the node's facts) adds the EtherChannel set
-    once the device is known to have a channel-group (switch) or a Port-channel interface (router)."""
+    once the device is known to have a channel-group (switch) or a Port-channel interface (router).
+    ``settings`` (probe_settings.ProbeSettings; None = defaults): protocol groups switched off for this device
+    are dropped (see COMMAND_GROUPS), and the user's own Cisco IOS show commands ride at the end of SLOW."""
+    fast, slow = _command_sets_all(n, nf)
+    if settings is None:
+        return fast, slow
+    label = n.label if n is not None else None
+    eff = PS.effective(settings, label)
+    # a command without a group is always read ('interfaces' is locked on)
+    fast = [c for c in fast if COMMAND_GROUPS.get(c, "interfaces") in eff.groups]
+    slow = [c for c in slow if COMMAND_GROUPS.get(c, "interfaces") in eff.groups]
+    slow += [c for c in PS.custom_commands(settings, "cisco", label) if c not in fast and c not in slow]
+    return fast, slow
+
+
+def _command_sets_all(n: TopoNode | None, nf: NodeFacts | None = None) -> tuple[list[str], list[str]]:
+    """command_sets() with every protocol group on and no custom commands."""
     switch = n is not None and n.role == NodeRole.SWITCH and n.managed
     fast, slow = (list(SW_FAST), list(SW_SLOW)) if switch else (list(IOS_FAST), list(IOS_SLOW))
     ec = nf.ec if nf is not None else None
@@ -2297,14 +2606,11 @@ def dmvpn_chip(tunnels: list[dict]) -> Chip:
 
 
 def _age_chip(c: Chip, age: float | None, interval: float) -> Chip:
+    """Record the age only: the chip keeps the look of its last read (no ⏱, no fade) until a newer read
+    changes it.  The age shows in the chip's tooltip."""
     c.age_s = age
-    if age is None:
-        return c
-    if age > FRESH_S:
-        c.stale = True
-        c.glyph = "⏱"
-    if age > FADE_FACTOR * interval:
-        c.faded = True
+    if age is not None and age > FRESH_S:
+        c.tooltip = f"{c.tooltip} (last read {int(age)} s ago)" if c.tooltip else f"last read {int(age)} s ago"
     return c
 
 

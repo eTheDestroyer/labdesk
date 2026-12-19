@@ -554,6 +554,10 @@ class MainWindow(QMainWindow):
                                    checkable=True)
         self.a_show_pw.setChecked(as_bool(self.settings.value("ui/hover_show_passwords", True), True))
         vm.addAction(self.a_show_pw)
+        self.a_probe_settings = self._act("Probe settings…", lambda: self.open_probe_settings(), None,
+                                          "How often LabDesk reads the devices, what it reads, per-device options "
+                                          "and your own show commands", icon="configure")
+        vm.addAction(self.a_probe_settings)
         self._build_console_menu(vm)
         vm.addSeparator()
         tm = vm.addMenu("Theme")
@@ -900,6 +904,7 @@ class MainWindow(QMainWindow):
         v.rename_pressed.connect(lambda: self.selected_key() and self.rename_node(self.selected_key()))
         self.scene.selectionChanged.connect(self._selection_changed)
         v.card_provider = self._hover_card_for
+        v.config_provider = self._hover_config_for
 
     def _fill_layers_menu(self, lm: QMenu) -> None:
         for a in self.layers.actions.values():
@@ -1863,6 +1868,47 @@ class MainWindow(QMainWindow):
         self.update_inspector()
         self.view.refresh_hover_card()
 
+    # --------------------------------------------------------------- probe settings (probe_settings.py)
+    def _probe_devices_by_key(self) -> dict:
+        """node key -> (label, vendor) of the devices the telemetry engine can read (IOS routers, managed
+        switches, vJunos)."""
+        tele = self._tele()
+        topo = getattr(tele, "topo", None) if tele is not None else None
+        if topo is None:
+            return {}
+        return {k: (n.label, n.vendor) for k, n in topo.nodes.items()
+                if n.vendor in ("cisco", "juniper") and (n.collected or (n.vendor == "juniper"
+                                                                          and n.role.value == "router"))}
+
+    def open_probe_settings(self, key: str | None = None):
+        """View ▸ Probe settings… (or right-click a device ▸ Probe settings for <label>…): intervals, protocol
+        groups, per-device options and custom show commands.  Save writes probe-settings.json (0600) and the
+        engine re-reads the devices whose settings changed right away."""
+        from .. import probe_settings as PS
+        from .probe_settings_dialog import ProbeSettingsDialog
+        tele = self._tele()
+        cur = tele.probe_settings if tele is not None else PS.load()
+        devs = {lbl: vendor for lbl, vendor in self._probe_devices_by_key().values()}
+        focus = self._label(key) if key else None
+        dlg = ProbeSettingsDialog(cur, devs, focus, self)
+        if dlg.exec() != ProbeSettingsDialog.Accepted:
+            return
+        try:
+            new = dlg.result_settings()
+            PS.save(new)
+        except (PS.SettingsError, OSError) as e:
+            info(self, "Probe settings", f"Not saved: {e}")
+            return
+        self.log("probe settings saved (probe-settings.json)", "ok")
+        if tele is not None:
+            try:
+                tele.set_probe_settings(new)
+            except Exception:  # noqa: BLE001
+                pass
+            self.poll()
+        self.update_inspector()
+        self.view.refresh_hover_card()
+
     # --------------------------------------------------------------- console window (View > Console)
     def _pick_launcher(self):
         """The console launcher: LabDesk's own console window on Linux (unless 'Use Konsole instead' is
@@ -2029,6 +2075,30 @@ class MainWindow(QMainWindow):
         if icon is None:
             icon = cache[ck] = device_pixmap(nv.dtype, 30, max(2.0, dpr))
         return model, icon
+
+    def _hover_config_for(self, item):
+        """Running-config peek beside the hover card of a running router.  Hovering also asks the
+        telemetry engine for a fresh read when the stored config is older than 30 s."""
+        from .config_peek import ConfigPeekModel
+        from .inspector import node_kind
+        nv = item.nv
+        if nv is None or node_kind(nv.dtype) != "router" or nv.state not in ("BOOTED", "running"):
+            return None
+        nt = nv.tele
+        text = getattr(nt, "config_text", None) if nt is not None else None
+        vendor = (getattr(nv.dtype, "vendor", "") or "")
+        if text is None and vendor not in ("cisco", "juniper"):
+            return None                           # no running-config collector for this platform yet
+        tele = self.ctl.telemetry
+        status = ""
+        if tele is not None:
+            try:
+                status = tele.want_config(nv.key)
+            except Exception:  # noqa: BLE001
+                status = ""
+        what = "configuration" if vendor == "juniper" else "running-config"
+        return ConfigPeekModel(nv.key, f"{nv.label} {what}", text,
+                               getattr(nt, "config_age_s", None) if nt is not None else None, status)
 
     def _label(self, key):
         item = self.scene.nodes.get(key)
@@ -2520,6 +2590,9 @@ class MainWindow(QMainWindow):
             m.addAction(icons.icon("edit-copy"), "Copy login").triggered.connect(lambda: self.copy_login(key, "user"))
             m.addAction(icons.icon("edit-copy"), "Copy password").triggered.connect(
                 lambda: self.copy_login(key, "password"))
+        if key in self._probe_devices_by_key():
+            m.addAction(icons.icon("configure"), f"Probe settings for {self._label(key)}…").triggered.connect(
+                lambda: self.open_probe_settings(key))
         m.addAction(icons.icon("document-properties"), "Properties…").triggered.connect(
             lambda: self.edit_properties(key))
         m.addAction(icons.icon("edit-delete", "danger"), "Delete… (Del)").triggered.connect(self.delete_selected)

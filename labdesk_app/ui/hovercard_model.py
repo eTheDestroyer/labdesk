@@ -167,8 +167,8 @@ def _live_row(nv, nt) -> Row:
         note = "probing…"
     if age is None:
         return Row("Live data", NOT_READ, tone="muted", note=note or ("first read running…" if cs == "learning" else ""))
-    if age > FRESH_S:
-        return Row("Live data", f"stale · last read {_age(age)}", tone="warn", note=note)
+    if age > FRESH_S:                                # last-known hold: say how old, no warning look
+        return Row("Live data", f"last read {_age(age)}", tone=None, note=note)
     return Row("Live data", f"read {_age(age)}", tone=None, note=note)
 
 

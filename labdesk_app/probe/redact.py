@@ -26,13 +26,23 @@ _JUNOS = re.compile(r"\$9\$[^\s\"';]+")                       # Junos $9$ revers
 _FORTI = re.compile(r"\bENC [A-Za-z0-9+/=]{8,}")
 _FORTI_SET = re.compile(r"^(\s*set (?:password|passwd|psksecret|ppk-secret|auth-pwd|key)) .*$", re.M)
 _JUNOS_SECRET = re.compile(r'(\b(?:encrypted-password|secret|authentication-key|pre-shared-key ascii-text)) "[^"]*"')
+# Junos 'display set' / curly-brace secrets, quoted or bare (vendor 'juniper' only: 'secret' etc. are common words
+# in other vendors' output).  Runs before the generic rules so their partial masks do not split a value.
+_JQ = r'(?:"[^"]*"|[^\s;]+)'
+_JUNOS_RULES = [
+    (re.compile(r"(\b(?:encrypted-password|plain-text-password-value|secret|simple-password|authentication-key"
+                r"(?: \d+ (?:type \S+ )?value)?|pre-shared-key (?:ascii-text|hexadecimal)|md5 \d+ key|"
+                r"key-chain \S+ key \d+ secret)) " + _JQ), r'\1 "' + MASK + '"'),
+    (re.compile(r"^(\s*(?:set )?snmp (?:\S+ )*?community) " + _JQ, re.M), r"\1 " + MASK),
+]
 
 
 def redact(text: str | None, vendor: str = "cisco") -> str:
     if not text:
         return text or ""
     out = text
-    for rx, rep in _IOS:
+    junos = (vendor or "").lower() in ("juniper", "junos", "vjunos")
+    for rx, rep in (_JUNOS_RULES if junos else _IOS):      # IOS line rules would split masked Junos values
         out = rx.sub(rep, out)
     out = _JUNOS_SECRET.sub(r'\1 "' + MASK + '"', out)
     out = _FORTI_SET.sub(r"\1 " + MASK, out)

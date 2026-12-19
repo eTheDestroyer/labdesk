@@ -526,6 +526,8 @@ class NodeFacts:
     accounts_note: str = ""                           # why accounts are unknown ('needs enable secret')
     iface_macs: "Fact | None" = None                  # Junos: {mac: 'ge-0/0/0'} (live 'show interfaces')
     junos_local_as: "Fact | None" = None              # Junos: routing-options autonomous-system (live)
+    # the user's own show commands (Probe settings ▸ Custom commands): command -> Fact(REDACTED raw output)
+    custom: dict[str, Fact[str]] = field(default_factory=dict)
 
     def iface(self, name: str) -> IfFact | None:
         if self.ifaces is None:
@@ -1041,6 +1043,9 @@ def ios_facts_update(nf: NodeFacts, parsed: dict[str, Any], ts: float,
             if prev:                                     # keep slow-tier attributes
                 f.desc, f.mac, f.ospf_passive = prev.desc, prev.mac, prev.ospf_passive
                 f.prefixlen = prev.prefixlen
+                if not ob:                               # OSPF not read this burst (failed / switched off in
+                    #                                      Probe settings): keep the last-known OSPF view
+                    f.ospf_net, f.ospf_state, f.ospf_nbrs = prev.ospf_net, prev.ospf_state, prev.ospf_nbrs
             elif nf.ospf_passive_set is not None:        # SLOW ran before the first FAST
                 f.ospf_passive = k in nf.ospf_passive_set
             ifs[k] = f
@@ -1175,24 +1180,88 @@ def default_from_parse(rd: dict, cef: dict | None, nf: NodeFacts | None = None) 
                         rd.get("from_ip"), checked)
 
 
-def junos_facts_update(nf: NodeFacts, parsed: dict[str, Any], ts: float) -> None:
-    """Merge Junos (display json) parse results; command names per telemetry.JUNOS_COMMANDS."""
+JUNOS_CONFIG_CMD = "show configuration | display set"
+
+
+def junos_config_facts(d: dict, text: str, ts: float) -> ConfigFacts:
+    """parsers.junos.parse_config_set data + the REDACTED config text -> ConfigFacts (as IOS fills it from
+    the running-config: p2p / passive / shutdown interfaces, OSPF on, BGP AS, configured addresses)."""
+    cf = ConfigFacts(text=text, parsed={k: v for k, v in d.items() if k != "interfaces"})
+    for name, itf in d["interfaces"].items():
+        k = iface_key(name)
+        if itf["ospf_network"] == "POINT_TO_POINT":
+            cf.p2p_ifaces.add(k)
+        if itf["ospf_passive"]:
+            cf.passive_ifaces.add(k)
+        if itf["shutdown"]:
+            cf.shutdown_ifaces.add(k)
+        prim = (itf["ip"], itf["prefixlen"]) if itf.get("ip") and itf.get("prefixlen") is not None else None
+        method = "dhcp" if itf.get("dhcp") else ("static" if prim else "none")
+        if prim or itf.get("dhcp"):
+            cf.addrs[k] = AddrInfo(prim, tuple(itf.get("secondaries") or ()), method, None, None, "config", ts)
+    cf.ospf_enabled = bool(d["ospf"])
+    cf.bgp_asn = d["bgp"]["asn"] if d["bgp"] else None
+    return cf
+
+
+def junos_facts_update(nf: NodeFacts, parsed: dict[str, Any], ts: float, config_text: str | None = None) -> None:
+    """Merge Junos (display json) parse results; command names per telemetry.JUNOS_LIVE.  ``config_text`` is the
+    REDACTED 'show configuration | display set' (stored only when its parse is ok)."""
     def ok(cmd):
         r = parsed.get(cmd)
         return r if (r is not None and r.ok) else None
 
+    cfg = ok(JUNOS_CONFIG_CMD)
+    if cfg and config_text is not None:
+        nf.config = Fact(junos_config_facts(cfg.data, config_text, ts), ts)
+        if cfg.data.get("hostname"):
+            nf.hostname = cfg.data["hostname"]
     t = ok("show interfaces terse | display json")
     if t:
-        nf.ifaces = Fact({iface_key(r["iface"]): IfFact(r["iface"], r["iface"], r["ip"], r["prefixlen"],
-                                                        (r["admin"] or "").lower() or None,
-                                                        (r["oper"] or "").lower() or None, r["status"])
-                          for r in t.data}, ts)
+        old = nf.ifaces.value if nf.ifaces else {}
+        cfg_addrs = nf.config.value.addrs if nf.config else {}
+        ifs: dict[str, IfFact] = {}
+        addrs: dict[str, AddrInfo] = {}
+        for r in t.data:
+            k = iface_key(r["iface"])
+            dhcp = cfg_addrs.get(k) is not None and cfg_addrs[k].method == "dhcp"
+            f = IfFact(r["iface"], r["iface"], r["ip"], r["prefixlen"], (r["admin"] or "").lower() or None,
+                       (r["oper"] or "").lower() or None, r["status"], method="DHCP" if dhcp else None)
+            prev = old.get(k)
+            if prev is not None:                          # keep slow-tier attributes
+                f.desc, f.mac = prev.desc, prev.mac
+            ifs[k] = f
+            al = [tuple(a) for a in (r.get("addrs") or ([(r["ip"], r["prefixlen"])] if r["ip"] else []))]
+            addrs[k] = AddrInfo(al[0] if al else None, tuple(al[1:]),
+                                ("dhcp" if dhcp else "static") if al else ("dhcp" if dhcp else "none"),
+                                None, None, "cli", ts)
+        nf.ifaces = Fact(ifs, ts)
+        nf.addrs = Fact(addrs, ts)
+        nf.addr_live_ts = max(nf.addr_live_ts or 0.0, ts)
+        prune_overrides(nf)
+        lo = ifs.get(iface_key("lo0"))
+        nf.loopback = lo.ip if lo is not None and lo.ip else nf.loopback
+    de = ok("show interfaces descriptions | display json")
+    if de and nf.ifaces:
+        descs = {iface_key(r["iface"]): r["desc"] for r in de.data}
+        for k, f in nf.ifaces.value.items():
+            f.desc = descs.get(k)
+    ve = ok("show version | display json")
+    if ve and ve.data.get("hostname"):
+        nf.hostname = ve.data["hostname"]
+    ri = ok("show route instance master detail | display json")
+    if ri and ri.data.get("router_id"):
+        nf.rid = Fact(ri.data["router_id"], ts)
     oi = ok("show ospf interface detail | display json")
     if oi and nf.ifaces:
         for r in oi.data:
             f = nf.ifaces.value.get(iface_key(r["iface"]))
             if f:
                 f.ospf_net, f.ospf_state, f.ospf_passive = r["net_type"], r["state"], r["passive"]
+        seen = {iface_key(r["iface"]) for r in oi.data}
+        for k, f in nf.ifaces.value.items():
+            if k not in seen:
+                f.ospf_net = f.ospf_state = f.ospf_passive = None
         nf.ospf_running = Fact(bool(oi.data), ts)
     n = ok("show ospf neighbor | display json")
     if n:
@@ -1207,7 +1276,8 @@ def junos_facts_update(nf: NodeFacts, parsed: dict[str, Any], ts: float) -> None
     v = ok("show vrrp summary | display json")
     if v:
         nf.fhrp = Fact([FhrpGroup(Proto.VRRP, r["iface"], r["group"], r["state"], r["priority"], r["preempt"],
-                                  r["vip"]) for r in v.data], ts)
+                                  r["vip"], r.get("local_ip") if r["state"] == "Master" else None)
+                        for r in v.data], ts)
     d = ok("show route 0.0.0.0/0 exact | display json")
     if d:
         rd = d.data
@@ -2293,6 +2363,9 @@ def _side(topo: Topology, node_key: str, iface_label: str, facts: dict[str, Node
     if nf is None or nf.ifaces is None:
         return LinkSide.UNKNOWN, None, True
     f = nf.iface(iface_label)
+    ov = nf.side_overrides.get(iface_key(iface_label))
+    if ov is not None and ov[1] >= nf.ifaces.ts:              # a console message newer than the last read wins
+        return ov[0], f, False
     if not nf.ifaces.fresh(now, fresh_s):
         return LinkSide.UNKNOWN, f, True
     if f is None:

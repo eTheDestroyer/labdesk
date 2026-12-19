@@ -14,7 +14,8 @@ from .common import ANSI_RE, IP, ParseResult, error_marker, lines, mask_to_len
 __all__ = ["parse_interfaces_terse_json", "parse_interfaces_terse", "parse_ospf_neighbors_json",
            "parse_ospf_neighbors", "parse_ospf_interface_json", "parse_bgp_summary_json",
            "parse_vrrp_summary_json", "parse_routes_json", "parse_routes_terse", "parse_default_route",
-           "parse_ospf_overview_json", "parse_version_json"]
+           "parse_ospf_overview_json", "parse_version_json", "parse_interface_descriptions_json",
+           "parse_route_instance_json", "parse_config_set"]
 
 
 def _json_load(text):
@@ -234,7 +235,7 @@ def parse_interfaces_terse_json(text) -> ParseResult:
                 continue
             padmin, poper = _jv(pi, "admin-status"), _jv(pi, "oper-status")
             row = {"iface": pname, "short": pname, "unit": None, "ip": None, "prefixlen": None,
-                   "status": _status(padmin, poper), "admin": padmin, "oper": poper}
+                   "status": _status(padmin, poper), "admin": padmin, "oper": poper, "addrs": []}
             for li in _jl(pi, "logical-interface"):
                 lname = _jv(li, "name", "")
                 if re.search(r"\.(1638[4-6]|3276[7-9])$", lname):
@@ -244,9 +245,14 @@ def parse_interfaces_terse_json(text) -> ParseResult:
                         continue
                     for ia in _jl(af, "interface-address"):
                         loc = _jv(ia, "ifa-local")
-                        if loc and re.match(IP, loc) and row["ip"] is None:
-                            ip, _, plen = loc.partition("/")
-                            row.update(unit=lname, ip=ip, prefixlen=int(plen) if plen else 32)
+                        if not (loc and re.match(IP, loc)):
+                            continue
+                        ip, _, plen = loc.partition("/")
+                        plen = int(plen) if plen else 32
+                        if (ip, plen) not in row["addrs"]:
+                            row["addrs"].append((ip, plen))         # every inet address, first = primary
+                        if row["ip"] is None:
+                            row.update(unit=lname, ip=ip, prefixlen=plen)
                             lst = _status(_jv(li, "admin-status"), _jv(li, "oper-status"))
                             if row["status"] == "up" and lst != "up":
                                 row["status"] = lst
@@ -415,3 +421,135 @@ def parse_version_json(text) -> ParseResult:
         return ParseResult(True, {"hostname": _jv(si, "host-name"), "model": _jv(si, "product-model"),
                                   "version": _jv(si, "junos-version")})
     return ParseResult(True, {})
+
+
+def parse_interface_descriptions_json(text) -> ParseResult:
+    """show interfaces descriptions | display json -> [{iface, short, desc}] (unit 0 folds into its port;
+    a port's own description wins over its unit 0's)."""
+    data, g = _json_guard(text, "interface-information")
+    if g is not None:
+        return g
+    out: dict[str, dict] = {}
+    for info in _jl(data, "interface-information"):
+        for kind in ("physical-interface", "logical-interface"):
+            for it in _jl(info, kind):
+                name, desc = _phys(_jv(it, "name") or ""), _jv(it, "description")
+                if name and desc and (kind == "physical-interface" or name not in out):
+                    out[name] = {"iface": name, "short": name, "desc": desc}
+            for pi in _jl(info, "physical-interface"):           # nested units (some releases)
+                for li in _jl(pi, "logical-interface"):
+                    name, desc = _phys(_jv(li, "name") or ""), _jv(li, "description")
+                    if name and desc and name not in out:
+                        out[name] = {"iface": name, "short": name, "desc": desc}
+    return ParseResult(True, list(out.values()))
+
+
+def parse_route_instance_json(text) -> ParseResult:
+    """show route instance master detail | display json -> {router_id, instance} of the master instance
+    (the device router ID OSPF and BGP use unless overridden); router_id None when it is 0.0.0.0."""
+    data, g = _json_guard(text, "instance-information")
+    if g is not None:
+        return g
+    for info in _jl(data, "instance-information"):
+        for ic in _jl(info, "instance-core"):
+            name = _jv(ic, "instance-name")
+            if name not in (None, "master"):
+                continue
+            rid = _jv(ic, "router-id")
+            return ParseResult(True, {"router_id": rid if rid and rid != "0.0.0.0" else None,
+                                      "instance": name or "master"})
+    return ParseResult(True, {})
+
+
+_SET_PFX = re.compile(r"^(?:set|deactivate) ")
+
+
+def _unit_name(ifname: str, unit: str) -> str:
+    return ifname if unit == "0" else f"{ifname}.{unit}"
+
+
+def parse_config_set(text) -> ParseResult:
+    """show configuration | display set -> the facts LabDesk keeps from a running config (same spirit as
+    ios.parse_running_config): {hostname, router_id, interfaces: {name: {ip, prefixlen, secondaries, dhcp,
+    shutdown, description, ospf_network, ospf_passive}}, ospf: [areas], ospf_ifaces, bgp: {asn, groups,
+    neighbors} | None, static_routes: [{prefix, next_hop}], lines}.  Unit 0 is the port itself (ge-0/0/0);
+    other units are 'ge-0/0/0.100'.  Deactivated statements are ignored."""
+    if text is None:
+        return ParseResult(False, None, "no output")
+    err = error_marker(text) or next((l.strip() for l in lines(text) if l.strip().startswith("error:")), None)
+    if err:
+        return ParseResult(False, None, err)
+    stmts = [ln.strip() for ln in lines(ANSI_RE.sub("", text)) if _SET_PFX.match(ln.strip())]
+    inactive = [s[len("deactivate "):] for s in stmts if s.startswith("deactivate ")]
+    d = {"hostname": None, "router_id": None, "interfaces": {}, "ospf": [], "ospf_ifaces": {}, "bgp": None,
+         "static_routes": [], "lines": 0}
+
+    def itf(name):
+        return d["interfaces"].setdefault(name, {"ip": None, "prefixlen": None, "secondaries": [], "dhcp": False,
+                                                 "shutdown": False, "description": None, "ospf_network": None,
+                                                 "ospf_passive": False})
+
+    for s in stmts:
+        if not s.startswith("set "):
+            continue
+        body = s[4:]
+        if any(body == x or body.startswith(x + " ") for x in inactive):
+            continue
+        d["lines"] += 1
+        if (m := re.match(r"^system host-name (\S+)", body)):
+            d["hostname"] = m[1].strip('"')
+        elif (m := re.match(r"^routing-options router-id (" + IP + r")", body)):
+            d["router_id"] = m[1]
+        elif (m := re.match(r"^routing-options autonomous-system (\d+)", body)):
+            d["bgp"] = d["bgp"] or {"asn": None, "groups": [], "neighbors": []}
+            d["bgp"]["asn"] = int(m[1])
+        elif (m := re.match(r"^routing-options static route (" + IP + r"/\d+) next-hop (\S+)", body)):
+            d["static_routes"].append({"prefix": m[1], "next_hop": m[2]})
+        elif (m := re.match(r"^interfaces (\S+) (.*)$", body)):
+            name, rest = m[1], m[2]
+            if rest == "disable":
+                itf(name)["shutdown"] = True
+            elif (dm := re.match(r'^description "?(.*?)"?$', rest)):
+                itf(name)["description"] = dm[1]
+            elif (um := re.match(r"^unit (\d+) (.*)$", rest)):
+                uname, urest = _unit_name(name, um[1]), um[2]
+                if urest == "disable":
+                    itf(uname)["shutdown"] = True
+                elif (dm := re.match(r'^description "?(.*?)"?$', urest)):
+                    if um[1] != "0" or itf(name)["description"] is None:
+                        itf(uname)["description"] = dm[1]
+                elif (am := re.match(r"^family inet address (" + IP + r")/(\d+)", urest)):
+                    f = itf(uname)
+                    a = (am[1], int(am[2]))
+                    if f["ip"] is None:
+                        f["ip"], f["prefixlen"] = a
+                    elif "primary" in urest.split()[4:] and a != (f["ip"], f["prefixlen"]):
+                        f["secondaries"] = [x for x in f["secondaries"] if x != a] + [(f["ip"], f["prefixlen"])]
+                        f["ip"], f["prefixlen"] = a
+                    elif a != (f["ip"], f["prefixlen"]) and a not in f["secondaries"]:
+                        f["secondaries"].append(a)
+                elif re.match(r"^family inet dhcp(?:-client)?\b", urest):
+                    itf(uname)["dhcp"] = True
+        elif (m := re.match(r"^protocols ospf area (\S+)(?: interface (\S+)(?: (.*))?)?", body)):
+            if m[1] not in d["ospf"]:
+                d["ospf"].append(m[1])
+            if m[2]:
+                iname = _phys(m[2])
+                o = d["ospf_ifaces"].setdefault(iname, {"area": m[1], "p2p": False, "passive": False})
+                rest = m[3] or ""
+                if rest.startswith("interface-type p2p"):
+                    o["p2p"] = True
+                    itf(iname)["ospf_network"] = "POINT_TO_POINT"
+                elif rest == "passive" or rest.startswith("passive "):
+                    o["passive"] = True
+                    itf(iname)["ospf_passive"] = True
+        elif body.startswith("protocols ospf "):
+            d["ospf"] = d["ospf"] or ["?"]
+        elif (m := re.match(r"^protocols bgp group (\S+)(?: (.*))?$", body)):
+            d["bgp"] = d["bgp"] or {"asn": None, "groups": [], "neighbors": []}
+            if m[1] not in d["bgp"]["groups"]:
+                d["bgp"]["groups"].append(m[1])
+            nm = re.match(r"^neighbor (" + IP + r")", m[2] or "")
+            if nm and nm[1] not in d["bgp"]["neighbors"]:
+                d["bgp"]["neighbors"].append(nm[1])
+    return ParseResult(True, d)

@@ -73,6 +73,7 @@ class ConsoleWindow(QWidget):
         lay.addWidget(self.status)
         self.strip.selected.connect(self.select)
         self.strip.close_requested.connect(self.close_tab)
+        self.strip.moved.connect(self._tab_moved)
         self.strip.menu_requested.connect(self.show_menu)
         prefs.changed.connect(self._apply_prefs)
         self._apply_window_colours()
@@ -166,6 +167,7 @@ class ConsoleWindow(QWidget):
         view.message.connect(self.status.show_message)
         view.grid_changed.connect(lambda *_a: self._refresh_status())
         view.switch_tab.connect(self.step_tab)
+        view.move_tab.connect(self.move_current)
         view.zoom.connect(self.prefs.zoom)
         view.menu_requested.connect(self.show_menu)
         view.scrolled.connect(self._refresh_right)       # "N lines up" follows wheel / keys / handle at once
@@ -185,6 +187,16 @@ class ConsoleWindow(QWidget):
     def step_tab(self, step: int) -> None:
         if self.tabs:
             self.select((self.current + step) % len(self.tabs))
+
+    def move_current(self, step: int) -> None:
+        """Move the current tab one place left (-1) or right (+1); focus stays in its terminal."""
+        i = self.current
+        if 0 <= i < len(self.tabs) and self.strip.move_tab(i, i + step):
+            self.tabs[self.current].view.setFocus(Qt.OtherFocusReason)
+
+    def _tab_moved(self, src: int, dst: int) -> None:
+        """The strip moved a tab: keep ``self.tabs`` in the same order (the stack shows by widget, not index)."""
+        self.tabs.insert(dst, self.tabs.pop(src))
 
     def close_tab(self, i: int, ask: bool = True) -> bool:
         if not (0 <= i < len(self.tabs)):
@@ -318,6 +330,14 @@ class ConsoleWindow(QWidget):
         a.setEnabled(bool(view and view.session.alive))
         if view:
             a.triggered.connect(lambda _c=False: view.paste())
+        m.addSeparator()
+        i, n = self.current, len(self.tabs)
+        a = m.addAction("Move tab left\tCtrl+Shift+PgUp")
+        a.setEnabled(0 < i < n)
+        a.triggered.connect(lambda _c=False: self.move_current(-1))
+        a = m.addAction("Move tab right\tCtrl+Shift+PgDown")
+        a.setEnabled(0 <= i < n - 1)
+        a.triggered.connect(lambda _c=False: self.move_current(1))
         m.addSeparator()
         m.addAction("Larger text\tCtrl+Alt+=").triggered.connect(lambda _c=False: self.prefs.zoom(1))
         m.addAction("Smaller text\tCtrl+Alt+-").triggered.connect(lambda _c=False: self.prefs.zoom(-1))

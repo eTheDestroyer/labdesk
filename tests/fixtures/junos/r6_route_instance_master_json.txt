@@ -1,0 +1,72 @@
+{
+    "instance-information" : [
+    {
+        "attributes" : {"xmlns" : "http://xml.juniper.net/junos/26.2R0/junos-routing", 
+                        "junos:style" : "detail"
+                       }, 
+        "instance-core" : [
+        {
+            "instance-name" : [
+            {
+                "data" : "master"
+            }
+            ], 
+            "router-id" : [
+            {
+                "data" : "6.6.6.6"
+            }
+            ], 
+            "ipv6-router-id" : [
+            {
+                "data" : "0.0.0.0"
+            }
+            ], 
+            "instance-type" : [
+            {
+                "data" : "forwarding"
+            }
+            ], 
+            "instance-state" : [
+            {
+                "data" : "Active"
+            }
+            ], 
+            "instance-lsi-state" : [
+            {
+                "data" : "Complete"
+            }
+            ], 
+            "instance-rib" : [
+            {
+                "irib-name" : [
+                {
+                    "data" : "inet.0"
+                }
+                ], 
+                "irib-route-count" : [
+                {
+                    "data" : "3"
+                }
+                ], 
+                "irib-active-count" : [
+                {
+                    "data" : "3"
+                }
+                ], 
+                "irib-holddown-count" : [
+                {
+                    "data" : "0"
+                }
+                ], 
+                "irib-hidden-count" : [
+                {
+                    "data" : "0"
+                }
+                ]
+            }
+            ]
+        }
+        ]
+    }
+    ]
+}

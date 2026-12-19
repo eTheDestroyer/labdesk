@@ -619,6 +619,47 @@ def test_tab_strip_layout_states_and_overflow(app):
 
 
 
+def test_tabs_reorder_by_drag_and_by_move_tab(app):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from labdesk_app.ui.console import tabstrip as TS
+    strip = TS.ConsoleTabStrip(P.PHOSPHOR)
+    strip.resize(700, 38)
+    for label in ("R1", "R2", "R3"):
+        strip.add_tab(label)
+    strip.set_current(0)
+    moves = []
+    strip.moved.connect(lambda a, b: moves.append((a, b)))
+    # move_tab: the current tab stays current, out-of-range / no-op moves do nothing
+    assert strip.move_tab(0, 2) and [t.label for t in strip.tabs] == ["R2", "R3", "R1"] and strip.current == 2
+    assert not strip.move_tab(2, 2) and not strip.move_tab(0, 5) and moves == [(0, 2)]
+
+    def mouse(kind, x, buttons=Qt.LeftButton):
+        pos = QPointF(x, 15)
+        ev = QMouseEvent(kind, pos, strip.mapToGlobal(pos), Qt.LeftButton,
+                         buttons if kind != QEvent.MouseButtonRelease else Qt.NoButton, Qt.NoModifier)
+        app.sendEvent(strip, ev)
+
+    # drag R1 (index 2) all the way to the left: it passes R3 and R2, one swap each
+    r = strip.tab_rects()
+    mouse(QEvent.MouseButtonPress, r[2].center().x())
+    mouse(QEvent.MouseMove, r[2].center().x() - 3)                # under the drag distance: nothing yet
+    assert not strip.dragging()
+    mouse(QEvent.MouseMove, r[0].left() + 5)
+    assert strip.dragging() and [t.label for t in strip.tabs] == ["R1", "R2", "R3"] and strip.current == 0
+    assert moves[1:] == [(2, 1), (1, 0)]
+    strip.grab()                                                   # paints the dragged tab under the cursor
+    mouse(QEvent.MouseButtonRelease, r[0].left() + 5)
+    assert not strip.dragging()
+    # a plain click still just selects, no move
+    got = []
+    strip.selected.connect(got.append)
+    r = strip.tab_rects()
+    mouse(QEvent.MouseButtonPress, r[1].center().x())
+    mouse(QEvent.MouseButtonRelease, r[1].center().x())
+    assert got == [1] and len(moves) == 3
+    strip.deleteLater()
+
 def test_a_scrolled_tab_strip_starts_with_a_whole_tab(app):
     """Overflow scrolls a whole tab at a time: no tab (and no session dot) is ever cut by a chevron."""
     from PySide6.QtCore import QPoint, Qt
@@ -1007,6 +1048,18 @@ def test_each_new_console_adds_a_tab_and_reopening_switches_or_restarts(app, tmp
     assert win.current == 1
     win.step_tab(1)
     assert win.current == 0
+    # reorder: Ctrl+Shift+PgDn (the view's move_tab) moves the current tab, which stays current;
+    # the window's tab list follows the strip, so each tab keeps its own terminal
+    views = [t.view for t in win.tabs]
+    win.tabs[0].view.move_tab.emit(1)
+    assert [t.label for t in win.tabs] == ["HUB", "R1"] == [t.label for t in win.strip.tabs]
+    assert win.current == 1 and win.stack.currentWidget() is views[0] is win.tabs[1].view
+    win.move_current(1)                                            # already last: nothing happens
+    assert [t.label for t in win.tabs] == ["HUB", "R1"]
+    labels = [a.text().split("\t")[0] for a in win.build_menu(win.tabs[1].view).actions() if a.text()]
+    assert "Move tab left" in labels and "Move tab right" in labels
+    win.move_current(-1)
+    assert [t.label for t in win.tabs] == ["R1", "HUB"] and win.current == 0
     # closing a live tab asks; an ended one does not; the last tab closes the window
     pids = [t.session.pid for t in win.tabs]
     win.close_tab(0)

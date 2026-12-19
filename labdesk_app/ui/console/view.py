@@ -281,6 +281,7 @@ class TerminalView(QWidget):
     message = Signal(str, int)           # text for the status line, milliseconds
     grid_changed = Signal(int, int)      # model columns, rows
     switch_tab = Signal(int)             # +1 / -1
+    move_tab = Signal(int)               # +1 / -1: move this console's tab right / left
     zoom = Signal(int)                   # +1 / -1 / 0 (reset)
     menu_requested = Signal(QPoint)      # global position
     scrolled = Signal()                  # the scrollback position changed (wheel, keys, handle)
@@ -572,6 +573,9 @@ class TerminalView(QWidget):
                 return
             if key in (Qt.Key_Tab, Qt.Key_Backtab):
                 self.switch_tab.emit(-1)
+                return
+            if key in (Qt.Key_PageUp, Qt.Key_PageDown):
+                self.move_tab.emit(-1 if key == Qt.Key_PageUp else 1)
                 return
         if ctrl and not alt:
             if key == Qt.Key_PageUp:

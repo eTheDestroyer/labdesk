@@ -1,0 +1,27 @@
+
+inet.0: 3 destinations, 3 routes (3 active, 0 holddown, 0 hidden)
++ = Active Route, - = Last Active, * = Both
+
+6.6.6.6/32         *[Direct/0] 00:45:18
+                    >  via lo0.0
+10.0.56.0/30       *[Direct/0] 00:45:09
+                    >  via ge-0/0/0.0
+10.0.56.2/32       *[Local/0] 00:45:09
+                       Local via ge-0/0/0.0
+
+mgmt_junos.inet.0: 3 destinations, 3 routes (3 active, 0 holddown, 0 hidden)
++ = Active Route, - = Last Active, * = Both
+
+0.0.0.0/0          *[Access-internal/12] 00:45:14, metric 0
+                    >  to 192.168.122.1 via fxp0.0
+192.168.122.0/24   *[Direct/0] 00:45:18
+                    >  via fxp0.0
+192.168.122.30/32  *[Local/0] 00:45:18
+                       Local via fxp0.0
+
+mgmt_junos.inet6.0: 1 destinations, 1 routes (1 active, 0 holddown, 0 hidden)
++ = Active Route, - = Last Active, * = Both
+
+fe80::5254:ff:fe2a:90e3/128
+                   *[Local/0] 00:45:18
+                       Local via fxp0.0

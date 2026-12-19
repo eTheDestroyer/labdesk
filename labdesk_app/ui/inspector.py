@@ -1,8 +1,8 @@
 """Inspector dock (L4): a header card (glyph, name, kind line, StatusPill, 'updated 3 s ago'), visible primary
 actions (Console · Start/Stop · Config… · ⋯) and per-kind tabs:
 
-    router  Overview | Interfaces | Routing | Protocols | Config | Capture
-    switch  Overview | VLANs | Ports | STP | MAC | EtherChannel | Config
+    router  Overview | Interfaces | Routing | Protocols | Config | Custom
+    switch  Overview | VLANs | Ports | STP | MAC | EtherChannel | Config | Custom
     host    Overview | Config
     cloud   Overview
 
@@ -64,9 +64,9 @@ NODE_TONE = {"BOOTED": ("up", "booted"), "running": ("up", "booted"), "STARTED":
 
 # tab indices (stable: pages are hidden, never removed)
 (TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC,
- TAB_CONFIG) = range(10)
-KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG},
-             "switch": {TAB_OVERVIEW, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC, TAB_CONFIG},
+ TAB_CONFIG, TAB_CUSTOM) = range(11)
+KIND_TABS = {"router": {TAB_OVERVIEW, TAB_IFACES, TAB_ROUTING, TAB_PROTOCOLS, TAB_CONFIG, TAB_CUSTOM},
+             "switch": {TAB_OVERVIEW, TAB_VLANS, TAB_PORTS, TAB_STP, TAB_MAC, TAB_EC, TAB_CONFIG, TAB_CUSTOM},
              "host": {TAB_OVERVIEW, TAB_CONFIG},
              "cloud": {TAB_OVERVIEW}}
 
@@ -396,6 +396,7 @@ class Inspector(QWidget):
         self._build_protocols()
         self._build_switch_tabs()
         self._build_config()
+        self._build_custom()                   # TAB_CUSTOM (appended last: indices stay stable)
         self._router_tabs = [self.tabs.widget(i) for i in (1, 2, 3)]
         self.tabs.currentChanged.connect(self._tab_changed)
         self.stack.addWidget(self.node_page)
@@ -892,6 +893,53 @@ class Inspector(QWidget):
         v.addWidget(note)
         self.tabs.addTab(w, "Config")
 
+    def _build_custom(self):
+        """Custom: the raw (redacted) output of the user's own show commands (Probe settings ▸ Custom
+        commands), read with the SLOW tier."""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 10, 0, 4)
+        row = QHBoxLayout()
+        self.cust_head = _muted("")
+        self.cust_head.setWordWrap(True)
+        self.cust_btn = QPushButton(icons.icon("configure"), "Probe settings…")
+        self.cust_btn.setToolTip("Add or change your own show commands for this device")
+        self.cust_btn.clicked.connect(lambda: self.key and hasattr(self.win, "open_probe_settings")
+                                      and self.win.open_probe_settings(self.key))
+        row.addWidget(self.cust_head, 1)
+        row.addWidget(self.cust_btn)
+        v.addLayout(row)
+        self.cust_text = QPlainTextEdit()
+        self.cust_text.setReadOnly(True)
+        self.cust_text.setFont(T.mono(0.9))
+        self.cust_text.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.cust_text.setPlaceholderText("No custom commands for this device. Add them in Probe settings… "
+                                          "(View menu, or right-click the device).")
+        v.addWidget(self.cust_text, 1)
+        v.addWidget(_muted("Read-only show commands, read with the slow reads. Secrets are redacted."))
+        self.tabs.addTab(w, "Custom")
+        self.tabs.setTabToolTip(TAB_CUSTOM, "Output of your own show commands (Probe settings)")
+
+    def _fill_custom(self, nv):
+        nt = nv.tele
+        custom = dict(getattr(nt, "custom", None) or {}) if nt is not None else {}
+        if not custom:
+            self.cust_head.setText("No custom commands for this device")
+            if self.cust_text.toPlainText():
+                self.cust_text.clear()
+            return
+        ages = [age for text, age in custom.values() if text is not None and age is not None]
+        head = f"{len(custom)} command{'s' if len(custom) != 1 else ''}"
+        head += f" · read {T.fmt_age(min(ages))}" if ages else " · not read yet"
+        self.cust_head.setText(head)
+        # the body holds no ages, so it is only replaced when an output changed (scroll / selection survive)
+        body = "\n".join(f"=== {cmd}\n{(text.rstrip() if text is not None else '(not read yet)')}\n"
+                         for cmd, (text, _age) in custom.items())
+        if body != self.cust_text.toPlainText():
+            sb = self.cust_text.verticalScrollBar().value()
+            self.cust_text.setPlainText(body)
+            self.cust_text.verticalScrollBar().setValue(sb)
+
     def _build_link_page(self):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -1158,6 +1206,8 @@ class Inspector(QWidget):
         elif changed:
             self.cfg_text.clear()
             self.cfg_age.setText("running-config not read yet" + (" (hosts are not probed)" if kind == "host" else ""))
+        if kind in ("router", "switch"):
+            self._fill_custom(nv)
         self.stack.setCurrentIndex(1)
 
     def _fill_facts(self, nv, data):
@@ -1909,7 +1959,8 @@ class Inspector(QWidget):
             return
         key = self.key
         self.rt_btn.setEnabled(False)
-        self.rt_status.setText("reading 'show ip route'…")
+        junos = key.startswith("kvm:") or "juniper" in (key or "")
+        self.rt_status.setText("reading 'show route'…" if junos else "reading 'show ip route'…")
 
         def done(res):
             self.rt_btn.setEnabled(True)
@@ -2003,13 +2054,20 @@ class Inspector(QWidget):
             self.cfg_text.verticalScrollBar().setValue(sb)
         elif text is None:
             self.cfg_text.clear()
-        self.cfg_age.setText(f"running-config · {T.fmt_age(nt.config_age_s)}" if nt.config_age_s is not None
-                             else "running-config not read yet (needs the console at '#' or an enable secret)")
+        junos = getattr(nt, "vendor", "") == "juniper"
+        what = _config_word(nt)
+        self.cfg_btn.setToolTip("Read 'show configuration | display set' again (over SSH)" if junos else
+                                "Read 'show running-config' again (waits for the console to be free)")
+        self.cfg_age.setText(f"{what} · {T.fmt_age(nt.config_age_s)}" if nt.config_age_s is not None
+                             else f"{what} not read yet " + ("(read over SSH after the first probe)" if junos else
+                                                             "(needs the console at '#' or an enable secret)"))
 
     def _refresh_config(self):
         if not self.key:
             return
         key = self.key
+        tv = getattr(self.win.view_data, "telemetry", None)
+        what = _config_word(tv.nodes.get(key) if tv is not None else None)
         self.cfg_btn.setEnabled(False)
         self.cfg_btn.setText("Reading…")
 
@@ -2021,7 +2079,7 @@ class Inspector(QWidget):
                 return
             if self.key == key and res.data.get("text"):
                 self.cfg_text.setPlainText(res.data["text"])
-                self.cfg_age.setText(f"running-config · read {time.strftime('%H:%M:%S')}")
+                self.cfg_age.setText(f"{what} · read {time.strftime('%H:%M:%S')}")
 
         def fail(e):
             self.cfg_btn.setEnabled(True)
@@ -2032,6 +2090,11 @@ class Inspector(QWidget):
     def _apply_condition(self):
         if self.link_key and self.cond_combo.currentText():
             self.win.set_condition(self.link_key, self.cond_combo.currentText())
+
+
+def _config_word(nt) -> str:
+    """What the Config tab shows: Junos 'configuration' (display set), else the IOS 'running-config'."""
+    return "configuration" if getattr(nt, "vendor", "") == "juniper" else "running-config"
 
 
 def login_summary(label: str, first=None) -> str:

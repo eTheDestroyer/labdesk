@@ -453,8 +453,8 @@ def test_engine_link_stays_coloured_while_console_open_and_follows_shutdown():
     t[0] += 1
     eng.tap_once("cml:r1")
     assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UP
-    eng.console_open = set()                                         # console closed, R1 not read yet: grey
-    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UNKNOWN
+    eng.console_open = set()                    # console closed, R1 not read yet: the last-known state holds
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UP
     eng.shutdown()
 
 def test_console_close_kicks_a_probe_and_a_last_tap():
@@ -552,3 +552,32 @@ def test_tap_reads_interface_up_down_messages_once():
     assert tap.fold_side(side, up[0]) == "PROTO_DOWN" and tap.fold_side("PROTO_DOWN", up[1]) == "UP"
     assert tap.fold_side("UP", tap.LinkMsg("Gi0/0", "proto", "down")) == "PROTO_DOWN"
     assert tap.fold_side(None, tap.LinkMsg("Gi0/0", "link", "down")) == "DOWN"
+
+
+def test_display_holds_the_last_read_until_a_newer_read_changes_it():
+    """A late probe changes nothing on the canvas: links keep their colour, chips keep their glyph (no ⏱,
+    no fade); only a newer read changes the display.  A stopped node still drops its facts."""
+    from labdesk_app.facts import Fact, IfFact, LinkKind, NodeRole, TopoLink, TopoNode, Topology
+    from labdesk_app.telemetry import FRESH_S, Chip, Health, TelemetryEngine, _age_chip
+    topo = Topology("STARTED", {
+        "cml:r1": TopoNode("cml:r1", "R1", NodeRole.ROUTER, "cisco", "BOOTED", "iosv"),
+        "cml:r3": TopoNode("cml:r3", "R3", NodeRole.ROUTER, "cisco", "BOOTED", "iosv")},
+        {"cml:l1": TopoLink("cml:l1", "cml:r1", "cml:r3", "GigabitEthernet0/2", "GigabitEthernet0/0", "STARTED")})
+    t = [1000.0]
+    eng = TelemetryEngine(_TapClient(), now=lambda: t[0], console_scan=lambda ex: set(), autostart=False)
+    eng.lab_id, eng.topo = "lab", topo
+
+    def read(nk, lbl, name, ts, oper="up"):
+        nf = eng.facts.setdefault(nk, NodeFacts(nk, lbl))
+        nf.ifaces = Fact({iface_key(name): IfFact(name, short_iface(name), phys=oper, oper=oper)}, ts)
+
+    read("cml:r1", "R1", "GigabitEthernet0/2", 1000.0)
+    read("cml:r3", "R3", "GigabitEthernet0/0", 1000.0)
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UP
+    t[0] += 10 * FRESH_S                                             # probes late: nothing changes
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.UP
+    read("cml:r3", "R3", "GigabitEthernet0/0", t[0], oper="down")    # a newer read: the display follows it
+    assert eng._build_view(topo, t[0]).links["cml:l1"].status.kind == LinkKind.LINK_DOWN
+    c = _age_chip(Chip("BGP", "BGP 65000", Health.OK, "✓", "2/2 peers up"), 10 * FRESH_S, 15.0)
+    assert c.glyph == "✓" and not c.stale and not c.faded and "last read" in c.tooltip
+    eng.shutdown()
