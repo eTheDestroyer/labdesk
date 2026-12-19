@@ -1,0 +1,29 @@
+{
+  "format": "labdesk-plan-export",
+  "version": 1,
+  "token": "plan-7f3a9c",
+  "generated_at": "2026-12-19T12:00:00Z",
+  "site": "Demo flat",
+  "level": 0,
+  "unit": null,
+  "scenario": "evening, doors closed",
+  "future_key": {"kept": true},
+  "aps": [
+    {"name": "AP-Living", "band": "5", "channel": 36, "width": 80, "tx_dbm": 20},
+    {"name": "AP-Office", "lab_node": null, "band": "5", "channel": 52, "width": 80, "tx_dbm": 20}
+  ],
+  "clients": [
+    {"spot_id": "s1", "device_id": "phone", "ap": "AP-Living", "band": "5", "down_kbps_lo": 120000,
+     "up_kbps_lo": 80000, "loss_pct": 0.5, "latency_ms": null, "jitter_ms": null, "verdict": "pass",
+     "connect": true, "label": "emulated from model ±4 dB"},
+    {"spot_id": "s2", "device_id": "laptop", "ap": "AP-Office", "band": "5", "down_kbps_lo": 300000,
+     "up_kbps_lo": 250000, "loss_pct": 0, "latency_ms": 4, "jitter_ms": 2, "verdict": "pass",
+     "connect": true, "label": "emulated from model ±3 dB", "extra_client_key": 1},
+    {"spot_id": "s3", "device_id": "tv", "ap": "AP-Living", "band": "2.4", "down_kbps_lo": 0,
+     "up_kbps_lo": 0, "loss_pct": 100, "latency_ms": null, "jitter_ms": null, "verdict": "none",
+     "connect": false, "label": "emulated from model ±6 dB"},
+    {"spot_id": "s4", "device_id": "phone", "ap": "AP-Gone", "band": "5", "down_kbps_lo": 50000,
+     "up_kbps_lo": 20000, "loss_pct": 2, "latency_ms": null, "jitter_ms": null, "verdict": "weak",
+     "connect": true, "label": "emulated from model ±5 dB"}
+  ]
+}

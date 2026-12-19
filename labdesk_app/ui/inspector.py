@@ -1342,8 +1342,10 @@ class Inspector(QWidget):
         cml = lv.key.startswith("cml:")
         cond = lv.condition
         if cond is not None and cond.enabled:
+            note = getattr(self.win, "plan_link_note", lambda _k: None)(lv.key)   # MS-1: from a plan export
             self.cond_label.setText(f"<span style='color:{T.text_hex(T.EVENT_HUES['sim'])}'>Active: "
-                                    f"{html.escape(cond.label or 'conditioned')}</span>")
+                                    f"{html.escape(cond.label or 'conditioned')}</span>"
+                                    + (f"<br><span style='color:{_gray()}'>{html.escape(note)}</span>" if note else ""))
         else:
             self.cond_label.setText(f"<span style='color:{_gray()}'>No delay / loss applied.</span>")
         pulled = st is not None and ev(st.kind) == "CABLE_PULLED"

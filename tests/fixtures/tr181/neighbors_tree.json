@@ -1,0 +1,20 @@
+{
+  "Device": {
+    "WiFi": {
+      "NeighboringWiFiDiagnostic": {
+        "DiagnosticsState": "Completed",
+        "ResultNumberOfEntries": 4,
+        "Result": [
+          {"SSID": "Office", "BSSID": "00:3A:7D:11:22:33", "Channel": 1, "SignalStrength": -62,
+           "OperatingFrequencyBand": "2.4GHz", "OperatingChannelBandwidth": "20MHz", "Noise": -90},
+          {"SSID": "Office", "BSSID": "00:3a:7d:11:22:34", "Channel": 44, "SignalStrength": -55,
+           "OperatingFrequencyBand": "5GHz", "OperatingChannelBandwidth": "80MHz", "Noise": -96},
+          {"SSID": "", "BSSID": "00:3a:7d:11:22:35", "Channel": 37, "SignalStrength": -70,
+           "OperatingFrequencyBand": "6GHz", "OperatingChannelBandwidth": "160MHz"},
+          {"SSID": "Printer-Direct", "BSSID": "de:ad:be:ef:00:01", "Channel": 6,
+           "OperatingFrequencyBand": "2.4GHz"}
+        ]
+      }
+    }
+  }
+}

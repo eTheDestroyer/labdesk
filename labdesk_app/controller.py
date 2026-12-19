@@ -200,6 +200,38 @@ class LabController:
         self.open_lab(lab_id)
         return lab_id, ids
 
+    def build_plan_lab(self, topology: dict, title: str, conditions: list[tuple[str, str, dict]]
+                       ) -> tuple[str, dict[str, str], dict[str, dict]]:
+        """MS-1: import a lab made by site_lab.build (with client nodes), condition the link between each AP node
+        and its client node (``conditions``: [(AP label, client label, link condition)]), open the lab.  Returns
+        (lab id, {node label: node id}, {client label: {link, condition, ok, error}}).  A condition that fails is
+        reported, not retried; the lab stays as imported."""
+        lab_id = self.client.import_topology(topology, title)
+        applied: dict[str, dict] = {}
+        try:
+            ids = {n.get("label"): n.get("id") for n in self.client.nodes(lab_id) if n.get("label") and n.get("id")}
+            pair = {frozenset((l.get("node_a"), l.get("node_b"))): l.get("id") for l in self.client.links(lab_id)}
+        except Exception as e:  # noqa: BLE001
+            ids, pair = {}, {}
+            for _ap, cl, body in conditions:
+                applied[cl] = {"link": None, "condition": body, "ok": False, "error": f"not read back ({e})"}
+        for ap_lbl, cl_lbl, body in conditions:
+            if cl_lbl in applied:
+                continue
+            lid = pair.get(frozenset((ids.get(ap_lbl), ids.get(cl_lbl))))
+            rec = applied[cl_lbl] = {"link": f"cml:{lid}" if lid else None, "condition": body, "ok": False,
+                                     "error": None}
+            if not lid:
+                rec["error"] = "link not found after the import"
+                continue
+            try:
+                self.client.set_link_condition(lab_id, lid, body)
+                rec["ok"] = True
+            except Exception as e:  # noqa: BLE001
+                rec["error"] = str(e)
+        self.open_lab(lab_id)
+        return lab_id, ids, applied
+
     def export_yaml(self, path: str | Path) -> None:
         Path(path).write_text(self.client.download(self._lab()), encoding="utf-8")
 

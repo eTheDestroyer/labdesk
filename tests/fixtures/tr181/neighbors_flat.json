@@ -1,0 +1,16 @@
+{
+  "Device.WiFi.NeighboringWiFiDiagnostic.DiagnosticsState": "Requested",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SSID": "Home",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.BSSID": "ac:84:c6:12:34:56",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Channel": "6",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SignalStrength": "-49",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.OperatingFrequencyBand": "2.4GHz",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SSID": "Home",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.BSSID": "ac:84:c6:12:34:57",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.Channel": "149",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SignalStrength": "-60",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.OperatingChannelBandwidth": "80MHz",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.SSID": "NoSignal",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.BSSID": "11:22:33:44:55:66",
+  "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.Channel": "11"
+}

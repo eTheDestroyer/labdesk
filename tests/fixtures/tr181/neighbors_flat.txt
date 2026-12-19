@@ -1,0 +1,31 @@
+# dpcli get Device.WiFi.NeighboringWiFiDiagnostic. (CPE in the living room)
+Device.WiFi.NeighboringWiFiDiagnostic.DiagnosticsState=Complete
+Device.WiFi.NeighboringWiFiDiagnostic.ResultNumberOfEntries=4
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Radio=Device.WiFi.Radio.1
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SSID=Home
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.BSSID=AC:84:C6:12:34:56
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Mode=Infrastructure
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Channel=6
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SignalStrength=-48
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SecurityModeEnabled=WPA2-Personal
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.OperatingFrequencyBand=2.4GHz
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.OperatingChannelBandwidth=20MHz
+Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Noise=-92
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SSID" "Home"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.BSSID" "ac:84:c6:12:34:57"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.Channel" "36"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SignalStrength" "-57"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.OperatingFrequencyBand" "5GHz"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.OperatingChannelBandwidth" "80MHz"
+"Device.WiFi.NeighboringWiFiDiagnostic.Result.2.Noise" "-95"
+Device.WiFi.NeighboringWiFiDiagnostic.Result.3.SSID = "Neighbour Guest"
+Device.WiFi.NeighboringWiFiDiagnostic.Result.3.BSSID = "f0:9f:c2:aa:bb:cc"
+Device.WiFi.NeighboringWiFiDiagnostic.Result.3.Channel = "11"
+Device.WiFi.NeighboringWiFiDiagnostic.Result.3.SignalStrength = ""
+Device.WiFi.NeighboringWiFiDiagnostic.Result.3.OperatingFrequencyBand = "2.4GHz"
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.SSID FRITZ!Box 7590
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.BSSID 3C:A6:2F:01:02:03
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.Channel 100
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.SignalStrength -81
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.OperatingChannelBandwidth Auto
+Device.WiFi.NeighboringWiFiDiagnostic.Result.4.Noise 0

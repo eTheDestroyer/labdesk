@@ -347,6 +347,9 @@ class CMLClient:
             return payload or b""
         return b""
 
+    def links(self, lab_id: str) -> list[dict]:
+        return self.get(f"/labs/{self._q(lab_id)}/links?data=true") or []
+
     def link_condition(self, lab_id: str, link_id: str) -> dict:
         res = self.get(f"/labs/{self._q(lab_id)}/links/{self._q(link_id)}/condition")
         return res if isinstance(res, dict) else {}

@@ -30,6 +30,7 @@ from .catalog import AP_TAG, BY_KEY, default_config
 SW_PORTS = 24                          # access / core switch ports (CML's unmanaged switch takes up to 32)
 APS_PER_SWITCH = SW_PORTS - 1          # port0 is the uplink
 AP_PORTS = 2                           # an access point node: port0 uplink, port1 for a test client
+SW_MAX_PORTS = 32                      # CML's unmanaged switch
 GATEWAY = "10.30.0.1"
 ROUTER = "R-CORE"
 
@@ -81,6 +82,7 @@ class LabPlan:
     ap_labels: list                    # [(floor index, AccessPoint, node label)]
     switches: list[str]
     summary: list[str]                 # one line per access switch, for the confirmation
+    clients: list = field(default_factory=list)   # [(client spec, client node label, AP node label, cabled)]
 
 
 def _ifaces(labels: list[str]) -> list[dict]:
@@ -101,8 +103,20 @@ def _router_config() -> str:
     return base[:-len("end\n")] + lan + "end\n" if base.endswith("end\n") else base + lan
 
 
-def build(floors, title: str, taken: set[str] = frozenset()) -> LabPlan:
-    """The CML topology of a lab for ``floors`` ([(floor name, Site)]), named ``title``."""
+CLIENT_TAG = "plan-client"
+
+
+def _client_config(label: str) -> str:
+    return f"hostname {label}\nip link set dev eth0 up\nudhcpc -i eth0 -b -q\n"
+
+
+def build(floors, title: str, taken: set[str] = frozenset(), clients: dict | None = None) -> LabPlan:
+    """The CML topology of a lab for ``floors`` ([(floor name, Site)]), named ``title``.
+
+    ``clients`` (MS-1): {planner AP name: [client spec]} - each spec (``spot_id``, ``device_id``, ``connect``)
+    becomes an Alpine node under its AP, cabled to the AP's next port when ``connect`` is true (it then asks
+    R-CORE for a DHCP lease), left uncabled otherwise."""
+    clients = clients or {}
     gs = groups(floors)
     if not gs:
         raise ValueError("the 3D site has no access points of yours to put in a lab")
@@ -141,7 +155,8 @@ def build(floors, title: str, taken: set[str] = frozenset()) -> LabPlan:
         link(cores[k - 1], SW_PORTS - 1, cores[k], 0)
     # floors side by side (F1 on the left), each a block of its access switches with their access points under
     # them - no uplink crosses another floor's block
-    ap_labels, summary, switches = [], [], []
+    ap_labels, summary, switches, plan_clients = [], [], [], []
+    served: set[str] = set()
     col_gap, floor_gap, y = 80, 200, -180
     order = list(dict.fromkeys(g.floor for g, _l, _c in access))
     blocks = []
@@ -156,6 +171,7 @@ def build(floors, title: str, taken: set[str] = frozenset()) -> LabPlan:
         floors_seen.append((fname, tag))
         for (j, (g, sw_label, chunk)), w in zip(row, widths):
             cx = x + w / 2
+            row_step = 150 + 120 * max((len(clients.get(a.name, [])) for _fi, a in chunk), default=0)
             sid = node(sw_label, "unmanaged_switch", cx, y, _ports(1 + len(chunk)), tags=[tag])
             switches.append(sw_label)
             link(cores[j // per_core], 1 + j % per_core, sid, 0)
@@ -164,11 +180,27 @@ def build(floors, title: str, taken: set[str] = frozenset()) -> LabPlan:
                 lbl = SL.node_label(ap.name + ("-AP" if ap.name in infra else ""), used)
                 used.add(lbl)
                 in_row = min(4, len(chunk) - 4 * (i // 4))
-                aid = node(lbl, "unmanaged_switch", cx + (i % 4 - (in_row - 1) / 2) * 125, y + 170 + (i // 4) * 150,
-                           _ports(AP_PORTS), tags=[AP_TAG, tag])
+                mine = clients.get(ap.name, []) if ap.name not in served else []   # a name twice: the first
+                served.add(ap.name)
+                if sum(1 for c in mine if c.connect) > SW_MAX_PORTS - 1:
+                    raise ValueError(f"{ap.name} has {sum(1 for c in mine if c.connect)} connected clients; a lab "
+                                     f"access point node takes at most {SW_MAX_PORTS - 1}")
+                ax, ay = cx + (i % 4 - (in_row - 1) / 2) * 125, y + 170 + (i // 4) * row_step
+                n_cab = sum(1 for c in mine if c.connect)
+                aid = node(lbl, "unmanaged_switch", ax, ay, _ports(max(AP_PORTS, 1 + n_cab)), tags=[AP_TAG, tag])
                 link(sid, 1 + i, aid, 0)
                 ap_labels.append((fi, ap, lbl))
                 names.append(lbl)
+                port = 1
+                for k, cl in enumerate(mine):
+                    clbl = SL.node_label(f"C-{cl.spot_id}-{cl.device_id}"[:40], used)
+                    used.add(clbl)
+                    cid = node(clbl, "alpine", ax, ay + 120 * (k + 1), ["eth0"], tags=[CLIENT_TAG, tag],
+                               configuration=_client_config(clbl))
+                    if cl.connect:                 # ports only for cabled clients
+                        link(aid, port, cid, 0)
+                        port += 1
+                    plan_clients.append((cl, clbl, lbl, bool(cl.connect)))
             where = g.floor + (", shared areas" if g.unit == SHARED else f", apartment {g.unit}" if g.unit else "")
             summary.append(f"{sw_label} ({where}): {', '.join(names)}")
             x += w + col_gap
@@ -183,7 +215,7 @@ def build(floors, title: str, taken: set[str] = frozenset()) -> LabPlan:
                                    "tag_offset_x": 0, "tag_offset_y": 0, "tag_size": 14, "group_distance": 400,
                                    "thickness": 1, "border_style": "", "fill_color": "#A4C8E140",
                                    "border_color": "#00000080", "z_index": 1} for fname, tag in floors_seen]}
-    return LabPlan(topo, ap_labels, switches, summary)
+    return LabPlan(topo, ap_labels, switches, summary, plan_clients)
 
 
 def linked_site(site, plan: LabPlan, node_ids: dict[str, str], floor: int = 0):

@@ -595,6 +595,10 @@ class MainWindow(QMainWindow):
                                       "A new CML lab with a node for every planned access point, access switches "
                                       "and a core router (asks first)")
         vm.addAction(self.a_site_build)
+        self.a_plan_build = self._act("Build a lab from a plan export…", self.build_lab_from_plan_export, None,
+                                      "A lab with a client node per planned client spot, each link limited to what "
+                                      "the plan models (asks first)")
+        vm.addAction(self.a_plan_build)
         vm.addAction(self._act("Fit view", lambda: self.view.fit_all()))
         self.view_menu_btn = self._menu_button("View", "view-visible", vm, "Layers, legend, theme and layout")
         tb.addWidget(self.view_menu_btn)
@@ -1382,6 +1386,121 @@ class MainWindow(QMainWindow):
         self.log(f"building the lab {title}…")
         self.runner.submit(self.ctl.build_lab_from_site, plan.topology, title, on_done=done,
                            on_error=self.on_error("build a lab from the 3D site", True))
+
+    def _site_for_build(self):
+        """(site, site_ui) to build from: the open planner's (what is on screen), else the open lab's saved site,
+        else the stand-alone one; None when there is none."""
+        import copy
+        from .. import wifi_site as ws
+        lab_id = self.ctl.lab_id
+        win = getattr(self, "_site_win", None)
+        if win is not None and win.isVisible() and getattr(win, "lab_id", None) == lab_id:
+            win.flush()
+            return copy.deepcopy(win.site), win.ui_state()
+        store = self.ctl.state.lab(lab_id) if lab_id else self.ctl.state.data
+        raw = store.get("site")
+        if not isinstance(raw, dict):
+            return None
+        return ws.Site.from_dict(raw), store.get("site_ui")
+
+    def build_lab_from_plan_export(self, path: str | None = None) -> None:
+        """MS-1: a lab from the 3D site plus a ``labdesk-plan-export`` file - a client node per planned client
+        spot under its AP, its link conditioned to what the plan models.  Refuses a stale or unknown export;
+        asks before creating anything."""
+        from .. import plan_lab, site_lab
+        if path is None:
+            from PySide6.QtWidgets import QFileDialog
+            path, _f = QFileDialog.getOpenFileName(self, "Plan export", "", "LabDesk plan export (*.json)")
+            if not path:
+                return
+        try:
+            export = plan_lab.load_export(Path(path))
+        except (OSError, plan_lab.ExportError) as e:
+            info(self, "Plan export", f"This file cannot be used: {e}")
+            return
+        got = self._site_for_build()
+        if got is None:
+            info(self, "Plan export", "There is no 3D site yet: open View > 3D site and place access points.")
+            return
+        site, ui = got
+        try:
+            fresh = plan_lab.check_fresh(export, plan_lab.current_token(site))
+        except plan_lab.ExportError as e:
+            info(self, "Plan export", str(e))
+            return
+        if not fresh and not confirm(self, "Plan export", "LabDesk cannot check that this export matches the plan as "
+                                     "it is now.", "Use anyway", destructive=False,
+                                     detail="The planner of this LabDesk does not give a plan token yet, so a plan "
+                                     "redone after the export would not be noticed. Use the export only if you "
+                                     "made it from the current plan."):
+            return
+        site_title = site.meta.get("title") if isinstance(site.meta, dict) else None
+        names = {a.name for a in site.aps if not a.neighbour}
+        by_ap = {ap: cl for ap, cl in export.clients_by_ap().items() if ap in names}
+        lost = [c.spot_id for ap, cl in export.clients_by_ap().items() if ap not in names for c in cl]
+        title = site_lab.lab_title_for(export.site or (site.meta.get("title") if isinstance(site.meta, dict) else None))
+        try:
+            plan = site_lab.build([("F1", site)], title, clients=by_ap)
+        except ValueError as e:
+            info(self, "Plan export", str(e)[:1].upper() + str(e)[1:] + ".")
+            return
+        conds = [(ap_lbl, cl_lbl, plan_lab.condition_for(spec)) for spec, cl_lbl, ap_lbl, cabled in plan.clients
+                 if cabled and plan_lab.condition_for(spec) is not None]
+        n_cl = len(plan.clients)
+        off = [cl_lbl for spec, cl_lbl, _a, cabled in plan.clients if not cabled]
+        lines = [f"{cl_lbl}: {b['bandwidth'] / 1000:g} Mbit/s, loss {b['loss']:g} %" for _a, cl_lbl, b in conds]
+        detail = (f"{plan_lab.RF_NOTE}\n\n" + "\n".join(plan.summary) + "\n\nClients (links emulated from the model, "
+                  f"scenario {export.scenario}; CML limits both directions alike, so each link gets the lower of "
+                  "the modelled down / up rates):\n" + "\n".join(lines))
+        warn = plan_lab.warnings(export)
+        if export.site and site_title and export.site != site_title:
+            warn.insert(0, f"the export is for the site “{export.site}”, the 3D site open is “{site_title}”")
+        if warn:
+            detail += "\n\nCheck: " + "; ".join(warn)
+        if off:
+            detail += "\n\nNot connected in the plan (no cable): " + ", ".join(off)
+        if lost:
+            detail += "\n\nLeft out - their access point is not in this 3D site: " + ", ".join(lost)
+        detail += (f"\n\nCML-Free runs {config.CML_FREE_NODE_LIMIT} nodes at a time: {site_lab.ROUTER} and up to "
+                   f"{config.CML_FREE_NODE_LIMIT - 1} clients. Nothing is started.")
+        if not confirm(self, "Build a lab from a plan export", f"Create the new lab “{title}” with "
+                       f"{len(plan.ap_labels)} access points and {n_cl} client{'s' if n_cl != 1 else ''}?",
+                       "Create lab", destructive=False, detail=detail):
+            return
+
+        def done(res):
+            new_id, ids, applied = res
+            linked = site_lab.linked_site(site, plan, ids)
+            st = self.ctl.state.lab(new_id)
+            st["site"], st["site_ui"] = linked.to_dict(), ui
+            labels = {}
+            for spec, cl_lbl, _a, cabled in plan.clients:
+                rec = applied.get(cl_lbl)
+                if rec and rec.get("ok") and rec.get("link"):
+                    labels[rec["link"]] = {"label": plan_lab.condition_label(spec, export), "spot_id": spec.spot_id,
+                                           "device_id": spec.device_id, "verdict": spec.verdict}
+            st["plan_export"] = plan_lab.lab_record(export, labels)
+            self.ctl.state.save()
+            bad = [f"{k}: {v.get('error')}" for k, v in applied.items() if not v.get("ok")]
+            self.log(f"built the lab {title}: {len(labels)} client links emulated from the plan", "ok")
+            for b in bad:
+                self.log(f"client link not conditioned - {b}", "warn")
+            old = getattr(self, "_site_win", None)
+            if old is not None:
+                old.close()
+                self._site_win = None
+            self._lab_opened()
+
+        self.log(f"building the lab {title} from the plan export…")
+        self.runner.submit(self.ctl.build_plan_lab, plan.topology, title, conds, on_done=done,
+                           on_error=self.on_error("build a lab from the plan export", True))
+
+    def plan_link_note(self, link_key: str) -> str | None:
+        """'emulated from model (±σ), scenario X' for a client link conditioned from a plan export, else None."""
+        lab_id = self.ctl.lab_id
+        rec = (self.ctl.state.lab(lab_id).get("plan_export") or {}) if lab_id else {}
+        item = (rec.get("links") or {}).get(link_key)
+        return f"{item['label']} · {rec.get('note', '')}".strip(" ·") if isinstance(item, dict) else None
 
     def _site_ap_delete(self, ap) -> bool:
         """3D site hook: an access point that mirrors a lab node is being deleted in the site.  Deleting it means

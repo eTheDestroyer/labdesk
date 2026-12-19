@@ -1,0 +1,18 @@
+[
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.DiagnosticsState", "value": "Complete"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.ResultNumberOfEntries", "value": "3"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SSID", "value": "Shop"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.BSSID", "value": "00:11:22:33:44:55"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.Channel", "value": "1"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.SignalStrength", "value": "-58"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.1.OperatingFrequencyBand", "value": "2.4GHz"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SSID", "value": "Shop"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.BSSID", "value": "00:11:22:33:44:56"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.Channel", "value": "52"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.SignalStrength", "value": "-63"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.OperatingFrequencyBand", "value": "5GHz"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.2.OperatingChannelBandwidth", "value": "80MHz"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.SSID", "value": "Shop-IoT"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.BSSID", "value": "00:11:22:33:44:57"},
+  {"name": "Device.WiFi.NeighboringWiFiDiagnostic.Result.3.Channel", "value": "6"}
+]

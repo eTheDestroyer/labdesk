@@ -1,0 +1,47 @@
+{
+  "_id": "001A2B-FRITZBox-ABC123",
+  "_lastInform": "2026-12-19T08:59:12.000Z",
+  "Device": {
+    "_object": true,
+    "WiFi": {
+      "_object": true,
+      "Radio": {
+        "2": {"_object": true, "OperatingFrequencyBand": {"_value": "5GHz", "_type": "xsd:string", "_writable": false}}
+      },
+      "NeighboringWiFiDiagnostic": {
+        "_object": true,
+        "DiagnosticsState": {"_value": "Complete", "_type": "xsd:string", "_timestamp": "2026-12-19T08:59:12.000Z", "_writable": true},
+        "ResultNumberOfEntries": {"_value": 3, "_type": "xsd:unsignedInt"},
+        "Result": {
+          "_object": true,
+          "1": {
+            "_object": true,
+            "SSID": {"_value": "Home", "_type": "xsd:string"},
+            "BSSID": {"_value": "AC:84:C6:12:34:56", "_type": "xsd:string"},
+            "Channel": {"_value": 11, "_type": "xsd:unsignedInt"},
+            "SignalStrength": {"_value": -52, "_type": "xsd:int"},
+            "Noise": {"_value": -93, "_type": "xsd:int"},
+            "OperatingFrequencyBand": {"_value": "2.4GHz", "_type": "xsd:string"},
+            "OperatingChannelBandwidth": {"_value": "20MHz", "_type": "xsd:string"}
+          },
+          "2": {
+            "_object": true,
+            "SSID": {"_value": "Home", "_type": "xsd:string"},
+            "BSSID": {"_value": "AC:84:C6:12:34:57", "_type": "xsd:string"},
+            "Channel": {"_value": 100, "_type": "xsd:unsignedInt"},
+            "SignalStrength": {"_value": -64, "_type": "xsd:int"},
+            "Radio": {"_value": "Device.WiFi.Radio.2", "_type": "xsd:string"},
+            "OperatingChannelBandwidth": {"_value": "80MHz", "_type": "xsd:string"}
+          },
+          "3": {
+            "_object": true,
+            "SSID": {"_value": "Hidden?", "_type": "xsd:string"},
+            "BSSID": {"_value": "", "_type": "xsd:string"},
+            "Channel": {"_value": 6, "_type": "xsd:unsignedInt"},
+            "SignalStrength": {"_value": -80, "_type": "xsd:int"}
+          }
+        }
+      }
+    }
+  }
+}
