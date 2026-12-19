@@ -6,7 +6,7 @@ One file holds one capture at one site and level::
      "device": {"model": ..., "os": ..., "app": ...}, "states": {<opening overrides>},
      "own_ssids": [<the customer's own network names>],
      "points":  [{x, y, z, level, pos_sd_m, t, bssid, ssid, hidden?, band, channel, width?, rssi_dbm, snr_db?,
-                  connected, source: "phone" | "ap" | "controller" | "tr181"}],
+                  connected, source: "phone" | "ap" | "controller" | "tr181" | "probe"}],
      "ap_side": [{ap_name | bssid, client_id, rssi_at_ap_dbm, spot_id?, t}]}
 
 This module:
@@ -55,7 +55,7 @@ from pathlib import Path
 FORMAT = "labdesk-survey"
 VERSION = 1                            # the MAJOR version this module reads and writes
 BANDS = ("2.4", "5", "6")
-SOURCES = ("phone", "ap", "controller", "tr181")
+SOURCES = ("phone", "ap", "controller", "tr181", "probe")   # probe: a fixed listening scanner, no uplink
 RSSI_MIN, RSSI_MAX = -120.0, 0.0
 IMPORT_KEY = "import"                  # extra key: how a file was imported (results, skipped, notes)
 SPOTS_KEY = "spots"                    # extra key: technician-marked spots

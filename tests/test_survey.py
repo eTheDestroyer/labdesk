@@ -609,3 +609,26 @@ def test_dump_fsyncs_the_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(sv.os, "open", no_dir_open)              # platforms without it: still written
     sv.dump(good_doc(), tmp_path / "t.json")
     assert sv.load(tmp_path / "t.json")["site_ref"] == "site-42"
+
+
+def test_probe_scanner_file_round_trips(tmp_path):
+    """A fixed neighbour scanner (Raspberry Pi) writes source "probe", extra per-point keys and a top-level
+    ``scans`` list (failed and empty scans too); all of it survives load -> dump -> load unchanged."""
+    d = sv.new_survey("bldg", level=1, device={"model": "Raspberry Pi 5", "os": "Debian 13", "app": "pi_survey"},
+                      captured_at="2026-12-19T15:00:00Z", own_ssids=["Home"])
+    sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:01", ssid="Neighbour", band="5", channel=36, rssi_dbm=-71,
+                 connected=False, source="probe", t="2026-12-19T15:00:01.250Z", spot_id="P1", scan_id="s-0001",
+                 scanner={"iface": "wlan0", "driver": "brcmfmac"}, rssi_confidence=0.6, freq_mhz=5180,
+                 center_channel=42, bss_load={"station_count": 3, "channel_utilization": 41})
+    d["scans"] = [{"scan_id": "s-0001", "t": "2026-12-19T15:00:01Z", "ok": True, "results": 1},
+                  {"scan_id": "s-0002", "t": "2026-12-19T15:00:31Z", "ok": False, "error": "busy", "results": 0},
+                  {"scan_id": "s-0003", "t": "2026-12-19T15:01:01Z", "ok": True, "results": 0}]
+    assert sv.validate(d) == []
+    p = d["points"][0]
+    assert p["source"] == "probe" and p["ssid"] is None and p["hidden"] is False
+    path = tmp_path / "pi.json"
+    sv.dump(d, path)
+    back = sv.load(path)
+    assert back == d and sv.validate(back) == []
+    sv.dump(back, tmp_path / "again.json")
+    assert (tmp_path / "again.json").read_text() == path.read_text()
