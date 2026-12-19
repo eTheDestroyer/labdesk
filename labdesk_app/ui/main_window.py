@@ -1223,9 +1223,25 @@ class MainWindow(QMainWindow):
         self.scene.update()
         if first:
             QTimer.singleShot(0, self.view.fit_all)
+        self._sync_open_site(data)
         self.update_inspector()
         self._update_summary()
         self.view.refresh_hover_card()
+
+    def _sync_open_site(self, data: LabData) -> None:
+        """An open 3D site of this lab follows the lab's access point nodes as they are added, removed or
+        renamed (site_link.py: matched by CML node id).  Only when that list changed; the lab is never changed."""
+        win = getattr(self, "_site_win", None)
+        if win is None or not win.isVisible() or getattr(win, "lab_id", None) != data.lab_id:
+            return
+        from .. import site_link
+        aps = site_link.lab_aps(data.nodes)
+        if aps != getattr(win, "_lab_aps_seen", None):
+            win._lab_aps_seen = aps
+            try:
+                win.sync_lab_aps(aps)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"3D site: could not follow the lab's access points ({e})", "warn")
 
     def _apply_telemetry(self, data: LabData):
         tv = data.telemetry
@@ -2074,6 +2090,15 @@ class MainWindow(QMainWindow):
         icon = cache.get(ck)
         if icon is None:
             icon = cache[ck] = device_pixmap(nv.dtype, 30, max(2.0, dpr))
+        if nv.dtype.key == "ap":                     # LabDesk hook: site_link - its plan in the 3D site
+            try:
+                from .. import site_link
+                sec = site_link.hover_section(site_link.plan_for_node(self.ctl.state, self.ctl.lab_id, nv.key,
+                                                                      nv.label))
+                if sec is not None:
+                    model.sections.append(sec)
+            except Exception:  # noqa: BLE001 - a hover card never breaks on the plan
+                pass
         return model, icon
 
     def _hover_config_for(self, item):
@@ -2110,7 +2135,8 @@ class MainWindow(QMainWindow):
         is open).  One window per lab; opening it again brings it forward and re-reads the lab's APs."""
         from .site3d import open_site_window
         lab_id = self.ctl.lab_id
-        labels = sorted(n.label for n in self.scene.nodes.values() if n.dtype.key == "ap") if lab_id else []
+        from .. import site_link
+        labels = site_link.lab_aps(self.view_data.nodes) if lab_id and self.view_data is not None else []
         win = getattr(self, "_site_win", None)
         if win is not None and getattr(win, "lab_id", None) == lab_id and win.isVisible():
             win.sync_lab_aps(labels)
@@ -2120,6 +2146,7 @@ class MainWindow(QMainWindow):
             title = self.view_data.title if lab_id and self.view_data is not None else ""
             win = self._site_win = open_site_window(self.ctl.state, lab_id, title, labels)
             win.lab_id = lab_id
+            win._lab_aps_seen = labels
             win.setWindowIcon(self.windowIcon())
             win.show()
         win.raise_()

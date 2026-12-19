@@ -3623,7 +3623,9 @@ class SiteWindow(QWidget):
             self._refresh(save=True)
 
     def sync_lab_aps(self, labels) -> None:
-        if self.site.sync_lab_aps(labels):
+        # LabDesk hook: site_link - ``labels`` are site_link.LabAp (CML node id + label) or plain labels
+        from ..site_link import sync as _lab_sync
+        if _lab_sync(self.site, labels):
             self._fill_lists()
             self._refresh(save=True)
 

@@ -1419,6 +1419,14 @@ class Inspector(QWidget):
             body.append(f"<span style='color:{_gray()}'>Placeholder access point: an L2 bridge with no radio, SSID "
                         "or console yet - the uplink and every client cabled to it are in one broadcast "
                         "domain.</span>")
+            try:                                  # LabDesk hook: site_link - its plan in the 3D site (read-only)
+                from .. import site_link
+                plan = site_link.plan_for_node(self.win.ctl.state, self.win.ctl.lab_id, nv.key, nv.label)
+                sec = site_link.inspector_html(plan, _gray(), T.status_text("warn").name())
+            except Exception:  # noqa: BLE001
+                sec = ""
+            if sec:
+                body.append(sec)
         elif not router and nt is not None and nt.switch is None and ev(nt.role) == "switch" and \
                 nv.dtype.node_definition == "unmanaged_switch":
             body.append(f"<span style='color:{_gray()}'>Unmanaged switch: no console, no VLANs, no spanning tree - "
