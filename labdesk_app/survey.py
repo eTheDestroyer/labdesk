@@ -4,8 +4,9 @@ One file holds one capture at one site and level::
 
     {"format": "labdesk-survey", "version": 1, "site_ref": ..., "level": ..., "unit": ..., "captured_at": ...,
      "device": {"model": ..., "os": ..., "app": ...}, "states": {<opening overrides>},
-     "points":  [{x, y, z, pos_sd_m, t, bssid, ssid, band, channel, width?, rssi_dbm, snr_db?, connected,
-                  source: "phone" | "ap" | "controller" | "tr181"}],
+     "own_ssids": [<the customer's own network names>],
+     "points":  [{x, y, z, level, pos_sd_m, t, bssid, ssid, hidden?, band, channel, width?, rssi_dbm, snr_db?,
+                  connected, source: "phone" | "ap" | "controller" | "tr181"}],
      "ap_side": [{ap_name | bssid, client_id, rssi_at_ap_dbm, spot_id?, t}]}
 
 This module:
@@ -17,12 +18,25 @@ This module:
   ``2`` is not), and keys this version does not know - at any level - are kept and written back unchanged;
 * imports a CPE's TR-181 neighbour scan (``from_tr181``), flat ``path=value`` text or JSON.
 
+**Where a point is.**  ``x``, ``y`` are metres in the floor's own frame - the Site's coordinates: origin at the
+floor box corner (0, 0), ``x`` along the width, ``y`` along the depth, as ``Site.walls``/``Site.aps`` use.
+``z`` is metres above that floor's finished floor (not above the site).  Every point (and spot) carries an
+integer ``level`` (the building floor; 0 for a single-room survey); a point without one is read as level 0
+(``point_level``).
+
+**Third-party networks.**  Only the customer's own SSIDs (``own_ssids``) are kept.  A neighbour network's BSSID
+is kept (needed to match it and map channels), its SSID is not: it is stored as ``ssid: null``, with
+``hidden: true|false`` when that is known.  ``add_point`` and ``from_tr181`` drop such SSIDs themselves, and
+``validate`` (so ``dump``) refuses a file that still holds one.  Nothing of a survey is ever written into a plan
+export or anything else that leaves this machine.
+
 **Device identity of every point.**  Every point records the device that measured it: a point may carry its
 own ``device`` object (e.g. points merged from two phones), otherwise the file's ``device`` applies
 (``point_device``).  ``validate`` requires the file's ``device.model`` (and a point's own ``device.model``, when
 it has one) to be a non-empty string, so no point is without a device.
 
-Times (``captured_at``, every ``t``) are ISO 8601 UTC strings such as ``2026-12-19T12:00:00Z``; numbers must
+Times (``captured_at``, every ``t``) are ISO 8601 UTC strings such as ``2026-12-19T12:00:00Z`` (fractional
+seconds allowed; offsets and naive times are refused); numbers must
 be finite (NaN and Infinity are refused when checking, reading and writing).
 
 Ingest only: nothing here fits or calibrates, and nothing here talks to the network - survey files are
@@ -45,6 +59,7 @@ SOURCES = ("phone", "ap", "controller", "tr181")
 RSSI_MIN, RSSI_MAX = -120.0, 0.0
 IMPORT_KEY = "import"                  # extra key: how a file was imported (results, skipped, notes)
 SPOTS_KEY = "spots"                    # extra key: technician-marked spots
+OWN_KEY = "own_ssids"                  # the customer's own SSIDs: the only SSIDs a survey keeps
 
 _MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 _UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
@@ -149,9 +164,10 @@ def _bssid(v) -> str:
 # ---------------------------------------------------------------------------------------------------- building
 
 def new_survey(site_ref: str, level=None, unit=None, device: dict | None = None, captured_at: str | None = None,
-               states: dict | None = None) -> dict:
+               states: dict | None = None, own_ssids=()) -> dict:
     """An empty survey (``points: []``, ``ap_side: []``).  ``device`` is ``{model, os, app}`` of the measuring
-    device; ``captured_at`` defaults to now (UTC, ISO 8601); ``states`` are the opening overrides (doors, ...)."""
+    device; ``captured_at`` defaults to now (UTC, ISO 8601); ``states`` are the opening overrides (doors, ...);
+    ``own_ssids`` the customer's own network names (every other SSID is dropped)."""
     return {
         "format": FORMAT,
         "version": VERSION,
@@ -161,19 +177,63 @@ def new_survey(site_ref: str, level=None, unit=None, device: dict | None = None,
         "captured_at": utc_time(captured_at),
         "device": dict(device or {}),
         "states": dict(states or {}),
+        OWN_KEY: _own_list(own_ssids),
         "points": [],
         "ap_side": [],
     }
 
 
-def add_point(doc: dict, *, x, y, z, pos_sd_m, bssid: str, ssid: str, band, channel: int, rssi_dbm,
+def _own_list(own) -> list[str]:
+    if isinstance(own, str):
+        own = [own]
+    return sorted({str(s) for s in (own or ()) if s is not None and str(s) != ""})
+
+
+def own_ssids(doc: dict) -> frozenset[str]:
+    """The customer's own SSIDs of a survey (the only SSIDs it may hold)."""
+    own = doc.get(OWN_KEY)
+    return frozenset(s for s in own if isinstance(s, str)) if isinstance(own, list) else frozenset()
+
+
+def ssid_fields(ssid, own, hidden: bool | None = None) -> dict:
+    """``{"ssid": ..., "hidden"?: ...}`` for a scanned network: the SSID is kept only when it is one of ``own``;
+    a neighbour's is ``None``.  ``""``/``None`` is a hidden network (``hidden: true``), unless ``hidden`` says
+    otherwise; ``hidden`` is left out when it is not known."""
+    name = None if ssid is None else str(ssid)
+    if hidden is None and name is not None:
+        hidden = name == ""
+    out: dict = {"ssid": name if name and name in own else None}
+    if hidden is not None:
+        out["hidden"] = bool(hidden)
+    return out
+
+
+def _level(doc: dict, level) -> int:
+    if level is not None:
+        return level
+    lv = doc.get("level")
+    return lv if _is_int(lv) else 0
+
+
+def point_level(point: dict) -> int:
+    """The building floor of a point or spot (0 when it has none)."""
+    lv = point.get("level", 0)
+    return lv if _is_int(lv) else 0
+
+
+def add_point(doc: dict, *, x, y, z, pos_sd_m, bssid: str, ssid: str | None, band, channel: int, rssi_dbm,
               connected: bool, source: str, t=None, width: int | None = None, snr_db=None,
-              device: dict | None = None, **extra) -> dict:
+              device: dict | None = None, level: int | None = None, hidden: bool | None = None,
+              **extra) -> dict:
     """Append one measurement and return it.  ``band`` is normalized (``"5GHz"`` -> ``"5"``), ``bssid`` to
-    lower-case ``aa:bb:..``; ``t`` defaults to the file's ``captured_at``.  ``device`` only when this point was
-    measured by another device than the file's; ``extra`` keys are stored as given."""
-    p = {"x": x, "y": y, "z": z, "pos_sd_m": pos_sd_m, "t": utc_time(t) if t is not None else doc.get("captured_at"),
-         "bssid": _bssid(bssid), "ssid": ssid, "band": normalize_band(band) or band, "channel": channel}
+    lower-case ``aa:bb:..``; ``t`` defaults to the file's ``captured_at``; ``level`` to the file's ``level``
+    when that is an integer, else 0.  ``ssid`` is kept only when it is one of the file's ``own_ssids``
+    (``ssid_fields``).  ``device`` only when this point was measured by another device than the file's;
+    ``extra`` keys are stored as given."""
+    p = {"x": x, "y": y, "z": z, "level": _level(doc, level), "pos_sd_m": pos_sd_m,
+         "t": utc_time(t) if t is not None else doc.get("captured_at"), "bssid": _bssid(bssid)}
+    p.update(ssid_fields(ssid, own_ssids(doc), hidden))
+    p.update({"band": normalize_band(band) or band, "channel": channel})
     if width is not None:
         p["width"] = width
     p["rssi_dbm"] = rssi_dbm
@@ -205,10 +265,11 @@ def add_ap_side(doc: dict, *, client_id: str, rssi_at_ap_dbm, ap_name: str | Non
     return e
 
 
-def mark_spot(doc: dict, spot_id: str, x, y, z, pos_sd_m, note: str | None = None, t=None) -> dict:
+def mark_spot(doc: dict, spot_id: str, x, y, z, pos_sd_m, note: str | None = None, t=None,
+              level: int | None = None) -> dict:
     """Record a technician-marked spot in ``doc["spots"]`` (an extra key, kept on round trip) and return it.
     Marking a spot id again replaces the earlier mark."""
-    s = {"spot_id": spot_id, "x": x, "y": y, "z": z, "pos_sd_m": pos_sd_m,
+    s = {"spot_id": spot_id, "x": x, "y": y, "z": z, "level": _level(doc, level), "pos_sd_m": pos_sd_m,
          "t": utc_time(t)}
     if note is not None:
         s["note"] = note
@@ -244,6 +305,8 @@ def _check_pos(e: dict, where: str, out: list[str]) -> None:
     for k in ("x", "y", "z"):
         if not _is_num(e.get(k)):
             out.append(f"{where}.{k}: must be a number")
+    if "level" in e and not _is_int(e["level"]):
+        out.append(f"{where}.level: must be an integer (the building floor; 0 for a single room)")
     sd = e.get("pos_sd_m")
     if not _is_num(sd) or sd < 0:
         out.append(f"{where}.pos_sd_m: must be a number >= 0")
@@ -259,7 +322,7 @@ def _check_rssi(v, where: str, out: list[str]) -> None:
         out.append(f"{where}: must be a number in {RSSI_MIN:g}..{RSSI_MAX:g} dBm")
 
 
-def _check_point(p, i: int, out: list[str]) -> None:
+def _check_point(p, i: int, out: list[str], own: frozenset[str] = frozenset()) -> None:
     w = f"points[{i}]"
     if not isinstance(p, dict):
         out.append(f"{w}: must be an object")
@@ -269,8 +332,13 @@ def _check_point(p, i: int, out: list[str]) -> None:
     b = p.get("bssid")
     if not isinstance(b, str) or not _MAC.match(b.lower()):
         out.append(f"{w}.bssid: must be a MAC address aa:bb:cc:dd:ee:ff")
-    if not isinstance(p.get("ssid"), str):
-        out.append(f"{w}.ssid: must be a string (empty for a hidden network)")
+    ssid = p.get("ssid")
+    if "ssid" not in p or not (ssid is None or isinstance(ssid, str)):
+        out.append(f"{w}.ssid: must be one of own_ssids or null")
+    elif isinstance(ssid, str) and ssid not in own:
+        out.append(f"{w}.ssid: not one of own_ssids - a neighbour's SSID is not kept (store null)")
+    if "hidden" in p and not isinstance(p["hidden"], bool):
+        out.append(f"{w}.hidden: must be true or false when present")
     if p.get("band") not in BANDS:
         out.append(f"{w}.band: must be one of {', '.join(BANDS)} (got {p.get('band')!r})")
     ch = p.get("channel")
@@ -333,6 +401,10 @@ def validate(doc) -> list[str]:
             out.append(f"{k}: must be a string (or null)")
     _check_t(doc, "", out, "captured_at")
     _check_device(doc.get("device"), "device", out)
+    own = doc.get(OWN_KEY, [])
+    if not isinstance(own, list) or not all(_nonempty(s) for s in own):
+        out.append(f"{OWN_KEY}: must be a list of non-empty network names")
+    own = own_ssids(doc)
     if not isinstance(doc.get("states", {}), dict):
         out.append("states: must be an object")
     points = doc.get("points")
@@ -340,7 +412,7 @@ def validate(doc) -> list[str]:
         out.append("points: must be a list (empty for an empty scan)")
     else:
         for i, p in enumerate(points):
-            _check_point(p, i, out)
+            _check_point(p, i, out, own)
     ap_side = doc.get("ap_side", [])
     if not isinstance(ap_side, list):
         out.append("ap_side: must be a list")
@@ -547,7 +619,7 @@ def _radio_band(params: dict, ref) -> str | None:
 
 
 def from_tr181(text: str, *, x, y, z, pos_sd_m, t=None, site_ref: str, level=None, unit=None,
-               device: dict) -> dict:
+               device: dict, own_ssids=(), point_level: int | None = None) -> dict:
     """A survey from a CPE's ``Device.WiFi.NeighboringWiFiDiagnostic`` dump (see ``parse_tr181`` for the shapes;
     a vendor ``X_<VENDOR>_NeighboringWiFiDiagnostic`` object is read the same way).
 
@@ -557,6 +629,8 @@ def from_tr181(text: str, *, x, y, z, pos_sd_m, t=None, site_ref: str, level=Non
     is the result's OperatingFrequencyBand, else that of the radio its ``Radio`` reference names (when the dump
     has it), else guessed from the channel (with a note: 6 GHz channel numbers overlap the other bands).
     ``device`` is the CPE's identity ``{model, os, app}``; ``t`` an ISO 8601 UTC time (default: now).
+    Only SSIDs in ``own_ssids`` are kept; a neighbour's is ``null`` with ``hidden`` (``ssid_fields``).
+    ``point_level`` is the building floor of the CPE (default: ``level`` when it is an integer, else 0).
 
     Every row is checked like any point (``validate``); a row that fails - no BSSID or SignalStrength, a garbage
     BSSID, NaN, a positive or out-of-range SignalStrength (never converted: no guessing), no usable channel -
@@ -568,8 +642,12 @@ def from_tr181(text: str, *, x, y, z, pos_sd_m, t=None, site_ref: str, level=Non
     with ``points: []``; a dump with no NeighboringWiFiDiagnostic data at all raises SurveyError, as do a bad
     position, time or device (they would spoil every row)."""
     params = parse_tr181(text)
-    doc = new_survey(site_ref, level=level, unit=unit, device=device, captured_at=t)
+    doc = new_survey(site_ref, level=level, unit=unit, device=device, captured_at=t, own_ssids=own_ssids)
     t = doc["captured_at"]
+    if point_level is not None and not _is_int(point_level):
+        raise SurveyError("TR-181 import refused: point_level must be an integer")
+    own = doc[OWN_KEY]
+    plevel = _level(doc, point_level)
     bad: list[str] = []
     _check_pos({"x": x, "y": y, "z": z, "pos_sd_m": pos_sd_m}, "position", bad)
     _check_t(doc, "", bad, "captured_at")
@@ -631,13 +709,13 @@ def from_tr181(text: str, *, x, y, z, pos_sd_m, t=None, site_ref: str, level=Non
                 continue
         noise = _num(r.get("Noise"))
         snr = sig - noise if noise is not None and noise != 0 else None
-        row = {"captured_at": t}
-        p = add_point(row, x=x, y=y, z=z, pos_sd_m=pos_sd_m, t=t, bssid=str(r["BSSID"]),
-                      ssid=str(r.get("SSID") if r.get("SSID") is not None else ""), band=band, channel=ch,
+        row = {"captured_at": t, OWN_KEY: own}
+        p = add_point(row, x=x, y=y, z=z, level=plevel, pos_sd_m=pos_sd_m, t=t, bssid=str(r["BSSID"]),
+                      ssid=None if r.get("SSID") is None else str(r["SSID"]), band=band, channel=ch,
                       width=_width(r.get("OperatingChannelBandwidth")), rssi_dbm=sig, snr_db=snr,
                       connected=False, source="tr181")
         problems: list[str] = []
-        _check_point(p, i, problems)
+        _check_point(p, i, problems, frozenset(own))
         if problems:
             skip(i, "; ".join(pr.replace(f"points[{i}].", "", 1) for pr in problems))
             continue

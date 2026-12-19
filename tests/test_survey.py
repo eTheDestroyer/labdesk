@@ -18,7 +18,7 @@ SPOT = dict(x=3.5, y=2.0, z=1.0, pos_sd_m=0.5)
 
 def good_doc() -> dict:
     d = sv.new_survey("site-42", level="EG", unit="m", device=DEVICE, captured_at="2026-12-19T10:00:00Z",
-                      states={"door-kitchen": "closed"})
+                      states={"door-kitchen": "closed"}, own_ssids=["Home"])
     sv.add_point(d, x=1.0, y=2.0, z=1.2, pos_sd_m=0.3, bssid="AC-84-C6-12-34-56", ssid="Home", band="2.4GHz",
                  channel=6, width=20, rssi_dbm=-48, snr_db=44, connected=True, source="phone")
     sv.add_point(d, x=4.0, y=2.0, z=1.2, pos_sd_m=0.3, t="2026-12-19T10:01:00Z", bssid="ac:84:c6:12:34:57",
@@ -27,6 +27,12 @@ def good_doc() -> dict:
     sv.add_ap_side(d, bssid="ac:84:c6:12:34:57", client_id="phone-1", rssi_at_ap_dbm=-63)
     sv.mark_spot(d, "S1", 1.0, 2.0, 1.2, 0.3, note="by the sofa", t="2026-12-19T10:00:30Z")
     return d
+
+
+def _tr181_row(ssid_line: str, bssid: str = "00:11:22:33:44:55") -> str:
+    prefix = "Device.WiFi.NeighboringWiFiDiagnostic.Result.1."
+    text = ssid_line.replace('"SSID"', f'"{prefix}SSID"') if ssid_line.startswith('"') else prefix + ssid_line
+    return text + f"\n{prefix}BSSID={bssid}\n{prefix}Channel=6\n{prefix}SignalStrength=-50\n"
 
 
 # ------------------------------------------------------------------------------------------------- building
@@ -73,7 +79,11 @@ BAD_POINT = [
     ("connected", 1, "connected"),
     ("x", "1", ".x"),
     ("bssid", "not-a-mac", "bssid"),
-    ("ssid", None, "ssid"),
+    ("ssid", 5, "ssid"),
+    ("ssid", "Neighbour", "neighbour's SSID"),
+    ("hidden", "no", "hidden"),
+    ("level", 1.5, "level"),
+    ("level", "OG1", "level"),
     ("width", "80MHz", "width"),
     ("snr_db", "high", "snr_db"),
     ("t", None, ".t"),
@@ -261,10 +271,13 @@ def test_tr181_flat_text():
     b = pts["ac:84:c6:12:34:57"]                                            # "path" "value" variant
     assert (b["band"], b["channel"], b["width"], b["rssi_dbm"], b["snr_db"]) == ("5", 36, 80, -57, 38)
     c = pts["3c:a6:2f:01:02:03"]                                            # path value; band from channel
-    assert c["band"] == "5" and c["ssid"] == "FRITZ!Box 7590" and "width" not in c and "snr_db" not in c
+    assert c["band"] == "5" and "width" not in c and "snr_db" not in c
+    assert all(p["ssid"] is None for p in d["points"])                     # no own_ssids: every SSID dropped
+    assert "FRITZ!Box 7590" not in sv.dumps(d).replace(CPE["model"], "")
     for p in d["points"]:
         assert p["connected"] is False and p["source"] == "tr181"
         assert (p["x"], p["y"], p["z"], p["pos_sd_m"], p["t"]) == (3.5, 2.0, 1.0, 0.5, "2026-12-19T09:00:00Z")
+        assert p["level"] == 0                                             # file level "OG1" is no integer
     imp = d["import"]
     assert (imp["results"], imp["imported"], imp["skipped"]) == (4, 3, 1)
     assert imp["diagnostics_state"] == "Complete"
@@ -281,7 +294,8 @@ def test_tr181_json_tree():
     b = pts["00:3a:7d:11:22:34"]
     assert (b["band"], b["channel"], b["width"], b["snr_db"]) == ("5", 44, 80, 41)
     six = pts["00:3a:7d:11:22:35"]
-    assert six["band"] == "6" and six["channel"] == 37 and six["width"] == 160 and six["ssid"] == ""
+    assert six["band"] == "6" and six["channel"] == 37 and six["width"] == 160
+    assert six["ssid"] is None and six["hidden"] is True                   # empty SSID: a hidden network
     assert d["import"]["skipped"] == 1 and d["import"]["diagnostics_state"] == "Completed"
     assert d["import"]["notes"] == ["Result.4: skipped, no SignalStrength"]
 
@@ -350,7 +364,7 @@ def test_tr181_quirky_rows_skipped_with_notes(tmp_path):
     sv.dump(d, tmp_path / "s.json")                              # one bad row never makes it unsaveable
     pts = _by_bssid(d)
     assert set(pts) == {"ac:84:c6:00:00:01", "ac:84:c6:00:00:02", "ac:84:c6:00:00:08"}
-    assert pts["ac:84:c6:00:00:01"]["ssid"] == "Cafe;"                     # ';' kept on an unquoted SSID
+    assert pts["ac:84:c6:00:00:01"]["ssid"] is None                        # a neighbour's SSID is dropped
     assert pts["ac:84:c6:00:00:01"]["band"] == "2.4"                       # via Result.1.Radio
     six = pts["ac:84:c6:00:00:02"]
     assert (six["band"], six["channel"], six["width"]) == ("6", 37, 160)   # 6 GHz via Radio ref
@@ -421,11 +435,80 @@ def test_tr181_vendor_object():
     ('"SSID" "two words;"', "two words;"),
 ])
 def test_unquote_keeps_unquoted_punctuation(line, ssid):
-    prefix = "Device.WiFi.NeighboringWiFiDiagnostic.Result.1."
-    text = line.replace('"SSID"', f'"{prefix}SSID"') if line.startswith('"') else prefix + line
-    text += f"\n{prefix}BSSID=00:11:22:33:44:55\n{prefix}Channel=6\n{prefix}SignalStrength=-50\n"
-    d = sv.from_tr181(text, **SPOT, site_ref="s", device=CPE)
-    assert d["points"][0]["ssid"] == ssid
+    d = sv.from_tr181(_tr181_row(line), **SPOT, site_ref="s", device=CPE, own_ssids=[ssid])
+    assert d["points"][0]["ssid"] == ssid and d["points"][0]["hidden"] is False
+    assert sv.validate(d) == []
+
+
+# ------------------------------------------------------------------------------- privacy, frame, level, time
+
+def test_neighbour_ssid_dropped_bssid_kept():
+    d = sv.new_survey("s", device=DEVICE, own_ssids=["Home"])
+    own = sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:01", ssid="Home", band="5", channel=36, rssi_dbm=-50,
+                       connected=True, source="phone")
+    other = sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:02", ssid="Neighbour 5G", band="5", channel=36,
+                         rssi_dbm=-70, connected=False, source="phone")
+    hidden = sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:03", ssid="", band="5", channel=40, rssi_dbm=-80,
+                          connected=False, source="phone")
+    unknown = sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:04", ssid=None, band="5", channel=44, rssi_dbm=-80,
+                           connected=False, source="phone")
+    assert (own["ssid"], own["hidden"]) == ("Home", False)
+    assert (other["ssid"], other["hidden"], other["bssid"]) == (None, False, "aa:bb:cc:dd:ee:02")
+    assert (hidden["ssid"], hidden["hidden"]) == (None, True)
+    assert unknown["ssid"] is None and "hidden" not in unknown
+    assert sv.validate(d) == [] and "Neighbour" not in sv.dumps(d)
+
+
+def test_neighbour_ssid_in_a_file_is_refused_on_save(tmp_path):
+    d = good_doc()
+    d["points"][1]["ssid"] = "Neighbour"
+    with pytest.raises(sv.SurveyError):
+        sv.dump(d, tmp_path / "s.json")
+    assert not (tmp_path / "s.json").exists()
+
+
+def test_tr181_keeps_own_ssid_only():
+    text = _tr181_row("SSID=Home") + _tr181_row("SSID=Cafe", "00:11:22:33:44:66").replace("Result.1.", "Result.2.")
+    d = sv.from_tr181(text, **SPOT, site_ref="s", device=CPE, own_ssids=["Home"])
+    assert {p["bssid"]: p["ssid"] for p in d["points"]} == {"00:11:22:33:44:55": "Home", "00:11:22:33:44:66": None}
+    assert d["own_ssids"] == ["Home"] and sv.validate(d) == []
+
+
+def test_level_per_point_and_spot():
+    d = sv.new_survey("bldg", level=2, device=DEVICE)
+    p = sv.add_point(d, **SPOT, bssid="aa:bb:cc:dd:ee:01", ssid=None, band="5", channel=36, rssi_dbm=-50,
+                     connected=False, source="phone")
+    q = sv.add_point(d, **SPOT, level=3, bssid="aa:bb:cc:dd:ee:02", ssid=None, band="5", channel=36,
+                     rssi_dbm=-50, connected=False, source="phone")
+    s = sv.mark_spot(d, "S1", 1.0, 1.0, 1.1, 0.2)
+    assert (p["level"], q["level"], s["level"]) == (2, 3, 2)
+    assert sv.point_level({"x": 1}) == 0                                   # a point without one: level 0
+    assert sv.new_survey("room", device=DEVICE)["level"] is None
+    room = sv.new_survey("room", device=DEVICE)
+    assert sv.mark_spot(room, "S", 0, 0, 1, 0.1)["level"] == 0             # single room: level 0
+    d["spots"][0]["level"] = True
+    assert any("spots[0].level" in pr for pr in sv.validate(d))
+
+
+def test_tr181_point_level():
+    d = sv.from_tr181(_tr181_row("SSID=x"), **SPOT, site_ref="s", device=CPE, point_level=3)
+    assert d["points"][0]["level"] == 3
+    with pytest.raises(sv.SurveyError):
+        sv.from_tr181(_tr181_row("SSID=x"), **SPOT, site_ref="s", device=CPE, point_level="3")
+
+
+@pytest.mark.parametrize("t,ok", [
+    ("2026-12-19T10:00:00.123Z", True), ("2026-12-19T10:00:00Z", True),
+    ("2026-12-19T10:00:00+00:00", False), ("2026-12-19T10:00:00", False), ("2026-12-19T12:00:00+02:00", False),
+])
+def test_times_utc_z_only(t, ok):
+    assert sv.is_utc_time(t) is ok
+
+
+def test_own_ssids_must_be_names():
+    d = good_doc()
+    d["own_ssids"] = ["Home", ""]
+    assert any(pr.startswith("own_ssids") for pr in sv.validate(d))
 
 
 @pytest.mark.parametrize("kw", [dict(x=float("nan")), dict(pos_sd_m=-1), dict(t="yesterday"),
