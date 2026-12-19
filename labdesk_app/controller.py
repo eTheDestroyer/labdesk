@@ -189,6 +189,17 @@ class LabController:
         self.open_lab(lab_id)
         return lab_id
 
+    def build_lab_from_site(self, topology: dict, title: str) -> tuple[str, dict[str, str]]:
+        """Item E: import a topology made by site_lab.build as a new lab, open it, and return (lab id,
+        {node label: node id}) so the 3D site's access points can be linked to their nodes."""
+        lab_id = self.client.import_topology(topology, title)
+        try:                                   # read before opening; a failed read only means "link by name later"
+            ids = {n.get("label"): n.get("id") for n in self.client.nodes(lab_id) if n.get("label") and n.get("id")}
+        except Exception:  # noqa: BLE001
+            ids = {}
+        self.open_lab(lab_id)
+        return lab_id, ids
+
     def export_yaml(self, path: str | Path) -> None:
         Path(path).write_text(self.client.download(self._lab()), encoding="utf-8")
 

@@ -375,3 +375,13 @@ def test_canvas_mark_on_an_access_point_with_a_plan_problem(app):
     assert "Wi-Fi plan" not in tips()
     item.plan_warn = "Wi-Fi plan: AP-Lobby & AP-Office overlap on channel 36"
     assert "Wi-Fi plan: AP-Lobby &amp; AP-Office overlap" in tips()
+
+
+def test_a_copy_without_lab_keys_in_a_linked_site_is_unlinked_not_matched_by_name():
+    s = empty_site()
+    SL.sync(s, [A1, A2])
+    copy = s.add_ap("AP-Office", from_lab=True, x=1.0)                     # duplicated: the planner drops lab_* keys
+    office = s.aps[1]
+    SL.sync(s, [A1, SL.LabAp("cml:n2", "AP-Office")])
+    assert office.extra[SL.NODE_ID] == "cml:n2" and office.from_lab
+    assert not copy.from_lab and SL.NODE_ID not in copy.extra and copy.name == "AP-Office (unlinked)"

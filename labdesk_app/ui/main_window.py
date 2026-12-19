@@ -591,6 +591,10 @@ class MainWindow(QMainWindow):
                                        "Make a lab node for every access point of the 3D site that has none yet "
                                        "(asks first)")
         vm.addAction(self.a_site_to_lab)
+        self.a_site_build = self._act("Build a lab from the 3D site…", self.build_lab_from_site, None,
+                                      "A new CML lab with a node for every planned access point, access switches "
+                                      "and a core router (asks first)")
+        vm.addAction(self.a_site_build)
         vm.addAction(self._act("Fit view", lambda: self.view.fit_all()))
         self.view_menu_btn = self._menu_button("View", "view-visible", vm, "Layers, legend, theme and layout")
         tb.addWidget(self.view_menu_btn)
@@ -1316,6 +1320,68 @@ class MainWindow(QMainWindow):
             self.runner.submit(self.ctl.add_device, "ap", x0 + 140 * (i % 8), y0 + 140 * (i // 8), lbl,
                                on_done=lambda _k, lbl=lbl: (self.log(f"added access point {lbl}", "ok"), self.poll()),
                                on_error=self.on_error(f"add access point {lbl}", True))
+
+    def build_lab_from_site(self) -> None:
+        """Item E: a new CML lab from the 3D site (the open lab's, else the stand-alone one) - a placeholder AP
+        node per planned access point, an access switch per floor (or apartment), a core router; every access point
+        of the new lab's site is linked to its node.  Asks first; nothing is created before that."""
+        from .. import site_lab
+        from .. import wifi_site as ws
+        lab_id = self.ctl.lab_id
+        win = getattr(self, "_site_win", None)
+        if win is not None and win.isVisible() and getattr(win, "lab_id", None) == lab_id:
+            win.flush()
+            import copy
+            site, ui = copy.deepcopy(win.site), win.ui_state()     # what is confirmed is what the new lab gets
+        else:
+            store = self.ctl.state.lab(lab_id) if lab_id else self.ctl.state.data
+            raw = store.get("site")
+            if not isinstance(raw, dict):
+                info(self, "Build a lab", "There is no 3D site yet: open View > 3D site and place access points.")
+                return
+            site, ui = ws.Site.from_dict(raw), store.get("site_ui")
+        name = site.meta.get("title") if isinstance(site.meta, dict) else None
+        if not name and lab_id and self.view_data is not None:
+            name = self.view_data.title
+        title = site_lab.lab_title_for(name)
+        try:
+            plan = site_lab.build([("F1", site)], title)
+        except ValueError as e:
+            info(self, "Build a lab", str(e)[:1].upper() + str(e)[1:] + ".")
+            return
+        n_ap = len(plan.ap_labels)
+        renamed = [f"{a.name} → {lbl}" for _f, a, lbl in plan.ap_labels if a.name != lbl]
+        detail = ("\n".join(plan.summary) + f"\n\nCore: {site_lab.ROUTER} (IOSv, the only node that counts against "
+                  "the CML-Free limit) behind core switch(es); Wi-Fi LAN 10.30.0.0/24 with DHCP. Nothing is started."
+                  "\n\nLabDesk then opens the new lab. It gets its own copy of the 3D site with every access point "
+                  "linked to its node; the site you have now stays as it is.")
+        if renamed:
+            detail += "\n\nNode names CML allows: " + ", ".join(renamed)
+        if not confirm(self, "Build a lab", f"Create the new lab “{title}” with {n_ap} access point"
+                       f"{'s' if n_ap != 1 else ''} and {len(plan.switches)} access switch"
+                       f"{'es' if len(plan.switches) != 1 else ''}?", "Create lab", destructive=False, detail=detail):
+            return
+
+        def done(res):
+            new_id, ids = res
+            linked = site_lab.linked_site(site, plan, ids)
+            st = self.ctl.state.lab(new_id)
+            st["site"], st["site_ui"] = linked.to_dict(), ui
+            self.ctl.state.save()
+            missing = [lbl for _f, _a, lbl in plan.ap_labels if lbl not in ids]
+            self.log(f"built the lab {title}: {n_ap - len(missing)} access points linked to the 3D site", "ok")
+            if missing:
+                self.log(f"not read back after the import, linked by name when the 3D site opens: "
+                         f"{', '.join(missing)}", "warn")
+            old = getattr(self, "_site_win", None)
+            if old is not None:                # it belongs to the previous lab (or the stand-alone site)
+                old.close()
+                self._site_win = None
+            self._lab_opened()
+
+        self.log(f"building the lab {title}…")
+        self.runner.submit(self.ctl.build_lab_from_site, plan.topology, title, on_done=done,
+                           on_error=self.on_error("build a lab from the 3D site", True))
 
     def _site_ap_delete(self, ap) -> bool:
         """3D site hook: an access point that mirrors a lab node is being deleted in the site.  Deleting it means

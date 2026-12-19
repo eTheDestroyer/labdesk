@@ -51,7 +51,8 @@ def sync(site, aps) -> bool:
     """Make the site's lab access points follow ``aps`` (LabAp list).  Returns True when the site changed.
 
     * linked by node id: renamed with its node, place and radios kept;
-    * a mirrored access point from before node ids, or one unlinked earlier: linked again by name;
+    * one unlinked earlier (or waiting for a node made for it), or any in a site saved before node ids: by name;
+    * a mirrored copy with no node id in a linked site (duplicated, floor copied): unlinked, never by name;
     * a hand-drawn access point with a node's name: adopted only in a site that has no node ids yet (the
       planner's old name-based behaviour), never a neighbour's network;
     * node gone: the access point stays, unlinked (nothing planned is lost);
@@ -79,8 +80,10 @@ def sync(site, aps) -> bool:
     for ap in site.aps:
         if ap.neighbour or ap.extra.get(NODE_ID) in claimed:
             continue
-        mirrored_no_id = ap.from_lab and not ap.extra.get(NODE_ID)
-        if not (mirrored_no_id or ap.extra.get(UNLINKED) or (legacy and not ap.from_lab)):
+        # by name only: an access point unlinked earlier (or waiting for a node made for it), or - in a site saved
+        # before node ids - any of its access points.  A copy without lab keys in a linked site (duplicated, copied
+        # floor) is simply unlinked: it never takes a node by name.
+        if not (ap.extra.get(UNLINKED) or legacy):
             continue
         la = by_label.get(ap.name)
         if la is not None and la.key not in claimed:
