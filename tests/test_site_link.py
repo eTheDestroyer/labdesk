@@ -215,7 +215,8 @@ def test_live_sync_only_for_the_open_window_of_this_lab_and_only_on_change():
     from labdesk_app.ui.main_window import MainWindow
     calls = []
     win = SimpleNamespace(isVisible=lambda: True, lab_id="lab-1", sync_lab_aps=calls.append)
-    host = SimpleNamespace(_site_win=win, log=lambda *a, **k: None)
+    host = SimpleNamespace(_site_win=win, log=lambda *a, **k: None, _update_plan_marks=lambda d: None)
+    host._site_lab_aps = lambda nodes: MainWindow._site_lab_aps(host, nodes)
     ap = lambda k, l: SimpleNamespace(key=k, label=l, dtype=SimpleNamespace(key="ap"))
     data = SimpleNamespace(lab_id="lab-1", nodes=[ap("cml:n1", "AP-Lobby")])
     MainWindow._sync_open_site(host, data)
@@ -227,3 +228,150 @@ def test_live_sync_only_for_the_open_window_of_this_lab_and_only_on_change():
     win.isVisible = lambda: False
     MainWindow._sync_open_site(host, SimpleNamespace(lab_id="lab-1", nodes=[]))   # window closed
     assert len(calls) == 2
+
+
+# ------------------------------------------------------------------ D: the site -> the lab (asked each time)
+def test_node_labels_are_names_cml_allows_and_unique():
+    assert SL.node_label("AP1", set()) == "AP1"
+    assert SL.node_label("Living room AP", set()) == "Living-room-AP"
+    assert SL.node_label("  --Hall/1  ", set()) == "Hall-1"
+    assert SL.node_label("???", set()) == "AP"
+    assert SL.node_label("AP1", {"AP1", "AP1-2"}) == "AP1-3"
+    assert len(SL.node_label("x" * 90, set())) <= 63
+    s = empty_site()
+    a, b = s.add_ap("Hall"), s.add_ap("Hall")
+    assert [l for _a, l in SL.plan_node_labels([a, b], {"R1"})] == ["Hall", "Hall-2"]
+
+
+def test_planned_access_points_get_their_node_and_keep_place_and_radios():
+    s = empty_site()
+    SL.sync(s, [A1])                                                       # a site with node ids already
+    drawn = s.add_ap("Living room AP", x=6.0, y=3.0)
+    drawn.channel = 44
+    nb = s.add_ap("Neighbour", neighbour=True)
+    assert SL.planned_without_node(s) == [drawn]                           # never a neighbour's, never a linked one
+    pairs = SL.plan_node_labels(SL.planned_without_node(s), {"AP-Lobby"})
+    SL.mark_for_nodes(pairs)
+    assert drawn.name == "Living-room-AP" and drawn.extra[SL.UNLINKED] == SL.PLANNED
+    SL.sync(s, [A1, SL.LabAp("cml:n9", "Living-room-AP")])                 # the node arrived
+    assert drawn.from_lab and drawn.extra[SL.NODE_ID] == "cml:n9" and SL.UNLINKED not in drawn.extra
+    assert (drawn.x, drawn.y, drawn.channel) == (6.0, 3.0, 44) and len(s.aps) == 3 and not nb.from_lab
+
+
+def test_warn_text_for_the_canvas_mark():
+    ok = SL.ApPlan("A", True, [SL.RadioPlan("5", 36, 80, 20.0)])
+    assert SL.warn_text(ok) is None and SL.warn_text(False) is None and SL.warn_text(None) is None
+    assert SL.warn_text(SL.ApPlan("A", True, [SL.RadioPlan("5", 36, 80, 30.0, limit_dbm=27.0)])).startswith(
+        "Wi-Fi plan: 5 GHz EIRP 30 dBm")
+    assert SL.warn_text(SL.ApPlan("A", True, [], ["x overlaps y", "z"])) == "Wi-Fi plan: x overlaps y (+1 more)"
+    assert SL.warn_text(SL.ApPlan("A", False, [], ["x"])) is None           # switched off: nothing to warn about
+
+
+class _Runner:
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, fn, *args, on_done=None, on_error=None):
+        self.calls.append((fn, args, on_done, on_error))
+
+
+def _host(tmp_path, nodes, site=None):
+    from PySide6.QtCore import QRectF
+    state = config.State(tmp_path / "state.json")
+    if site is not None:
+        state.lab("lab-1")["site"] = site.to_dict()
+    added, deleted = [], []
+    ctl = SimpleNamespace(lab_id="lab-1", state=state, add_device=lambda *a: added.append(a),
+                          delete=lambda k: deleted.append(k))
+    logs = []
+    host = SimpleNamespace(ctl=ctl, view_data=SimpleNamespace(nodes=nodes), _site_win=None, runner=_Runner(),
+                           scene=SimpleNamespace(itemsBoundingRect=lambda: QRectF(0, 0, 400, 300)),
+                           log=lambda *a, **k: logs.append(a), poll=lambda: None,
+                           on_error=lambda *a: (lambda e: logs.append(("error", e))))
+    return host, state
+
+
+def test_add_site_aps_to_lab_asks_first_and_then_makes_placeholder_ap_nodes(app, tmp_path, monkeypatch):
+    from labdesk_app.ui import main_window as MW
+    s = empty_site()
+    SL.sync(s, [A1])
+    s.add_ap("Kitchen AP", x=4.0, y=2.0)
+    host, state = _host(tmp_path, [SimpleNamespace(key="cml:n1", label="AP-Lobby", dtype=SimpleNamespace(key="ap"))], s)
+    asked = []
+    monkeypatch.setattr(MW, "confirm", lambda *a, **k: asked.append(a[2]) or False)
+    MW.MainWindow.add_site_aps_to_lab(host)                                 # declined: nothing happens
+    assert asked == ["Add 1 access point node to the lab: Kitchen-AP?"] and host.runner.calls == []
+    assert state.lab("lab-1")["site"]["aps"][1]["name"] == "Kitchen AP"
+    monkeypatch.setattr(MW, "confirm", lambda *a, **k: True)
+    MW.MainWindow.add_site_aps_to_lab(host)
+    (fn, args, _done, _err), = host.runner.calls
+    assert args[0] == "ap" and args[3] == "Kitchen-AP" and args[2] > 300     # below the drawing
+    saved = state.lab("lab-1")["site"]["aps"][1]
+    assert saved["name"] == "Kitchen-AP" and saved[SL.UNLINKED] == SL.PLANNED and saved["x"] == 4.0
+
+
+def test_add_site_aps_to_lab_without_a_site_or_with_nothing_to_add_only_says_so(app, tmp_path, monkeypatch):
+    from labdesk_app.ui import main_window as MW
+    said = []
+    monkeypatch.setattr(MW, "info", lambda _p, _t, text: said.append(text))
+    monkeypatch.setattr(MW, "confirm", lambda *a, **k: pytest.fail("must not ask"))
+    host, _ = _host(tmp_path, [])
+    MW.MainWindow.add_site_aps_to_lab(host)
+    s = empty_site()
+    SL.sync(s, [A1])
+    host2, _ = _host(tmp_path / "b", [], s)
+    MW.MainWindow.add_site_aps_to_lab(host2)
+    assert "no 3D site yet" in said[0] and "already has a node" in said[1] and not host.runner.calls
+
+
+def test_deleting_a_linked_ap_in_the_site_asks_and_deletes_its_node(app, tmp_path, monkeypatch):
+    from labdesk_app.ui import main_window as MW
+    host, _ = _host(tmp_path, [])
+    s = empty_site()
+    SL.sync(s, [A1])
+    drawn = s.add_ap("Mine")
+    assert MW.MainWindow._site_ap_delete(host, drawn) is True and not host.runner.calls   # not a node: no question
+    monkeypatch.setattr(MW, "confirm", lambda *a, **k: False)
+    assert MW.MainWindow._site_ap_delete(host, s.aps[0]) is False and not host.runner.calls
+    monkeypatch.setattr(MW, "confirm", lambda *a, **k: True)
+    assert MW.MainWindow._site_ap_delete(host, s.aps[0]) is True
+    (fn, args, done, _err), = host.runner.calls
+    assert args == ("cml:n1",) and host._site_deleting == {"cml:n1"}
+    nodes = [SimpleNamespace(key="cml:n1", label="AP-Lobby", dtype=SimpleNamespace(key="ap"))]
+    assert MW.MainWindow._site_lab_aps(host, nodes) == []                   # the site does not re-add it meanwhile
+    done(None)
+    assert host._site_deleting == set()
+
+
+def test_site_window_delete_hook_can_keep_the_access_point(app, tmp_path):
+    from labdesk_app.ui.site3d import open_site_window
+    win = open_site_window(config.State(tmp_path / "state.json"), "lab-1", "Demo", [A1, A2], gl=False)
+    win.lab_ap_delete = lambda ap: False
+    win.ap_list.setCurrentRow(0)
+    win._del_ap()
+    assert len(win.site.aps) == 2
+    seen = []
+    win.lab_ap_delete = lambda ap: seen.append(ap.name) or True
+    win._del_ap()
+    assert seen == ["AP-Lobby"] and [a.name for a in win.site.aps] == ["AP-Office"]
+    win.close()
+
+
+def test_canvas_mark_on_an_access_point_with_a_plan_problem(app):
+    from PySide6.QtGui import QImage, QPainter
+    from labdesk_app.catalog import BY_KEY
+    from labdesk_app.ui.canvas import LabScene
+    from labdesk_app.ui.graphics import NodeItem
+    scene = LabScene()
+    item = NodeItem("cml:n1", "AP-Lobby", BY_KEY["ap"])
+    scene.addItem(item)
+
+    def tips():
+        img = QImage(600, 400, QImage.Format_ARGB32)
+        p = QPainter(img)
+        scene.render(p, source=item.sceneBoundingRect())
+        p.end()
+        return " ".join(t for _r, t in item._hits)
+    assert "Wi-Fi plan" not in tips()
+    item.plan_warn = "Wi-Fi plan: AP-Lobby & AP-Office overlap on channel 36"
+    assert "Wi-Fi plan: AP-Lobby &amp; AP-Office overlap" in tips()

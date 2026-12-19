@@ -736,6 +736,7 @@ class NodeItem(_HitMixin, QGraphicsObject):
     """A device tile: vendor outline, status badge, label, chip column, FHRP badges, collector chip."""
 
     SIZE = TILE
+    plan_warn: str | None = None       # access point: its plan in the 3D site has a problem (set by site_link's hook)
     moved = Signal(str, float, float)            # key, x, y  (emitted on mouse release)
     clicked = Signal(str)                        # released without moving
 
@@ -1144,6 +1145,12 @@ class NodeItem(_HitMixin, QGraphicsObject):
         br = self.tile_rect()
         # ---- tier 0: node badge (12 px at tier 1+, counter-scaled below) / cloud-down badge (16 px, any zoom)
         self._paint_badge(p, ctx, tk, lod, gk, br, nt, cdown)
+        if self.plan_warn:                           # 3D site plan problem: warning mark, top-left of the tile
+            c = QPointF(br.left() + 2.0, br.top() + 2.0)
+            _scaled(p, c, 1.0 if lod >= T.LOD_TIER1 else gk)
+            self._draw_badge(p, c, BADGE, "warn", T.status_fill("warn", tk), tk)
+            self._hit(p, QRectF(c.x() - 8, c.y() - 8, 16, 16), html.escape(self.plan_warn))
+            p.restore()
         lside = self.label_side()
         # ---- tier 2: FHRP role badges on the side opposite the chip column (secondary chips)
         # ---- tier 1: collector chip above the tile (V10)

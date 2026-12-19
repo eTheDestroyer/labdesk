@@ -587,6 +587,10 @@ class MainWindow(QMainWindow):
         self.a_site = self._act("3D site (Wi-Fi coverage)…", self.open_site_view, "Ctrl+3",
                                 "Model the room in 3D, place the access points and see their coverage")
         vm.addAction(self.a_site)
+        self.a_site_to_lab = self._act("Add the 3D site's access points to the lab…", self.add_site_aps_to_lab, None,
+                                       "Make a lab node for every access point of the 3D site that has none yet "
+                                       "(asks first)")
+        vm.addAction(self.a_site_to_lab)
         vm.addAction(self._act("Fit view", lambda: self.view.fit_all()))
         self.view_menu_btn = self._menu_button("View", "view-visible", vm, "Layers, legend, theme and layout")
         tb.addWidget(self.view_menu_btn)
@@ -1103,7 +1107,7 @@ class MainWindow(QMainWindow):
 
     def _sync_lab_actions(self, has_lab: bool):
         """Lab-scoped toolbar actions are disabled while no lab is open."""
-        for a in (self.a_start, self.a_stop, self.a_wipe, self.a_link, self.a_fit):
+        for a in (self.a_start, self.a_stop, self.a_wipe, self.a_link, self.a_fit, self.a_site_to_lab):
             a.setEnabled(has_lab)
         for b in (self.lab_menu_btn, self.sim_menu_btn):
             b.setEnabled(has_lab)
@@ -1231,17 +1235,115 @@ class MainWindow(QMainWindow):
     def _sync_open_site(self, data: LabData) -> None:
         """An open 3D site of this lab follows the lab's access point nodes as they are added, removed or
         renamed (site_link.py: matched by CML node id).  Only when that list changed; the lab is never changed."""
+        self._update_plan_marks(data)
         win = getattr(self, "_site_win", None)
         if win is None or not win.isVisible() or getattr(win, "lab_id", None) != data.lab_id:
             return
         from .. import site_link
-        aps = site_link.lab_aps(data.nodes)
+        aps = self._site_lab_aps(data.nodes)
         if aps != getattr(win, "_lab_aps_seen", None):
             win._lab_aps_seen = aps
             try:
                 win.sync_lab_aps(aps)
             except Exception as e:  # noqa: BLE001
                 self.log(f"3D site: could not follow the lab's access points ({e})", "warn")
+
+    def _site_lab_aps(self, nodes):
+        """The lab's access point nodes for the 3D site, without the ones being deleted from it right now."""
+        from .. import site_link
+        gone = getattr(self, "_site_deleting", set())
+        return [a for a in site_link.lab_aps(nodes) if a.key not in gone]
+
+    def _update_plan_marks(self, data) -> None:
+        """Canvas: an access point node whose plan in the 3D site has a problem gets a warning mark (site_link)."""
+        from .. import site_link
+        for nv in data.nodes:
+            if nv.dtype.key != "ap":
+                continue
+            item = self.scene.nodes.get(nv.key)
+            if item is None:
+                continue
+            try:
+                text = site_link.warn_text(site_link.plan_for_node(self.ctl.state, data.lab_id, nv.key, nv.label))
+            except Exception:  # noqa: BLE001
+                text = None
+            if getattr(item, "plan_warn", None) != text:
+                item.plan_warn = text
+                item.update()
+
+    def add_site_aps_to_lab(self) -> None:
+        """3D site -> lab: a node (placeholder access point) for every access point of the site that has none yet
+        - drawn by hand, placed by the auto-planner, or left unlinked.  Asks first; changes the lab only then."""
+        from .. import site_link
+        from .. import wifi_site as ws
+        lab_id = self.ctl.lab_id
+        if not lab_id or self.view_data is None:
+            return
+        win = getattr(self, "_site_win", None)
+        win = win if win is not None and win.isVisible() and getattr(win, "lab_id", None) == lab_id else None
+        if win is not None:
+            site = win.site
+        else:
+            raw = self.ctl.state.lab(lab_id).get("site")
+            if not isinstance(raw, dict):
+                info(self, "Add to the lab", "This lab has no 3D site yet: open it with View > 3D site first.")
+                return
+            site = ws.Site.from_dict(raw)
+        cands = site_link.planned_without_node(site)
+        if not cands:
+            info(self, "Add to the lab", "Every access point of the 3D site already has a node in this lab.")
+            return
+        pairs = site_link.plan_node_labels(cands, {n.label for n in self.view_data.nodes})
+        renamed = [f"{a.name} → {lbl}" for a, lbl in pairs if a.name != lbl]
+        detail = ("Each one is a placeholder access point (an unmanaged switch tagged labdesk-ap): not started, "
+                  "not cabled. Its place and radios in the 3D site stay as they are.")
+        if renamed:
+            detail += "\n\nRenamed to names CML allows: " + ", ".join(renamed)
+        names = ", ".join(lbl for _a, lbl in pairs)
+        if not confirm(self, "Add to the lab", f"Add {len(pairs)} access point node{'s' if len(pairs) > 1 else ''} "
+                       f"to the lab: {names}?", "Add to lab", destructive=False, detail=detail):
+            return
+        site_link.mark_for_nodes(pairs)
+        if win is not None:
+            win.flush()
+        else:
+            self.ctl.state.lab(lab_id)["site"] = site.to_dict()
+            self.ctl.state.save()
+        r = self.scene.itemsBoundingRect()
+        x0, y0 = (r.left(), r.bottom() + 140) if not r.isNull() else (0.0, 0.0)
+        for i, (_a, lbl) in enumerate(pairs):
+            self.log(f"adding access point {lbl}…")
+            self.runner.submit(self.ctl.add_device, "ap", x0 + 140 * (i % 8), y0 + 140 * (i // 8), lbl,
+                               on_done=lambda _k, lbl=lbl: (self.log(f"added access point {lbl}", "ok"), self.poll()),
+                               on_error=self.on_error(f"add access point {lbl}", True))
+
+    def _site_ap_delete(self, ap) -> bool:
+        """3D site hook: an access point that mirrors a lab node is being deleted in the site.  Deleting it means
+        deleting its node too (while the node exists it would come back) - asked first.  True = go ahead."""
+        from .. import site_link
+        key = ap.extra.get(site_link.NODE_ID) if ap.from_lab else None
+        if not key:
+            return True
+        parent = getattr(self, "_site_win", None) or self
+        if not confirm(parent, "Delete access point", f"{ap.name} is a node of the lab. Delete the node too?",
+                       "Delete AP and node", detail="The node is stopped, wiped and deleted from the CML lab. "
+                       "Cancel keeps both."):
+            return False
+        gone = self.__dict__.setdefault("_site_deleting", set())
+        gone.add(key)
+        self.log(f"deleting {ap.name}…")
+
+        def done(_r=None, key=key, name=ap.name):
+            gone.discard(key)
+            self.log(f"deleted {name}", "ok")
+            self.poll()
+
+        def failed(e, key=key, name=ap.name):
+            gone.discard(key)
+            self.on_error(f"delete {name}", True)(e)
+
+        self.runner.submit(self.ctl.delete, key, on_done=done, on_error=failed)
+        return True
 
     def _apply_telemetry(self, data: LabData):
         tv = data.telemetry
@@ -2136,7 +2238,7 @@ class MainWindow(QMainWindow):
         from .site3d import open_site_window
         lab_id = self.ctl.lab_id
         from .. import site_link
-        labels = site_link.lab_aps(self.view_data.nodes) if lab_id and self.view_data is not None else []
+        labels = self._site_lab_aps(self.view_data.nodes) if lab_id and self.view_data is not None else []
         win = getattr(self, "_site_win", None)
         if win is not None and getattr(win, "lab_id", None) == lab_id and win.isVisible():
             win.sync_lab_aps(labels)
@@ -2147,6 +2249,7 @@ class MainWindow(QMainWindow):
             win = self._site_win = open_site_window(self.ctl.state, lab_id, title, labels)
             win.lab_id = lab_id
             win._lab_aps_seen = labels
+            win.lab_ap_delete = self._site_ap_delete       # LabDesk hook: site_link (asks before deleting a node)
             win.setWindowIcon(self.windowIcon())
             win.show()
         win.raise_()

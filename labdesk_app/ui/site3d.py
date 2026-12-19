@@ -3618,6 +3618,9 @@ class SiteWindow(QWidget):
     def _del_ap(self) -> None:
         row = self.ap_list.currentRow()
         if 0 <= row < len(self.site.aps):
+            hook = getattr(self, "lab_ap_delete", None)   # LabDesk hook: site_link - may ask to delete the lab node
+            if hook is not None and not hook(self.site.aps[row]):
+                return
             del self.site.aps[row]
             self._fill_lists()
             self._refresh(save=True)

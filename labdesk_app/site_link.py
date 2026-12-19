@@ -273,3 +273,58 @@ def inspector_html(plan, muted: str, warn: str) -> str:
     else:
         lines.append(f"<span style='color:{muted}'>No channel overlap with the other access points.</span>")
     return head + "<br>" + "<br>".join(lines)
+
+
+# ------------------------------------------------------------------------- the site -> the lab (asked each time)
+PLANNED = "planned"                    # extra[UNLINKED] of an access point waiting for the node made for it
+
+
+def planned_without_node(site) -> list:
+    """Access points of the site with no node in the lab: drawn by hand, placed by the auto-planner, or unlinked
+    after their node went away.  Never a neighbour's network."""
+    return [a for a in site.aps if not a.from_lab and not a.neighbour]
+
+
+def node_label(name: str, taken: set[str]) -> str:
+    """A CML node name for an access point name (1-63 of letters, digits, '_', '.', '-', starting with a letter
+    or digit), not one of ``taken``: 'Living room AP' -> 'Living-room-AP', a second 'AP1' -> 'AP1-2'."""
+    import re
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip()).strip("-")
+    base = re.sub(r"^[^A-Za-z0-9]+", "", base)[:60] or "AP"
+    label, n = base, 2
+    while label in taken:
+        label, n = f"{base[:60 - len(str(n))]}-{n}", n + 1
+    return label
+
+
+def plan_node_labels(aps, taken) -> list[tuple]:
+    """(access point, node name) for each access point, names unique against the lab and each other."""
+    taken = set(taken)
+    out = []
+    for a in aps:
+        lbl = node_label(a.name, taken)
+        taken.add(lbl)
+        out.append((a, lbl))
+    return out
+
+
+def mark_for_nodes(pairs) -> None:
+    """Before the nodes are made: each access point takes its node's name and waits, unlinked, for it; the next
+    sync links it by that name (keeping its place and radios)."""
+    for ap, lbl in pairs:
+        ap.name = lbl
+        ap.extra.pop(NODE_ID, None)
+        ap.extra[UNLINKED] = ap.extra.get(UNLINKED) or PLANNED
+
+
+def warn_text(plan) -> str | None:
+    """One line for the canvas mark of an access point node whose plan has a problem (None = nothing to show)."""
+    if not isinstance(plan, ApPlan) or not plan.enabled:
+        return None
+    if plan.over_limit:
+        r = next(r for r in plan.radios if r.limit_dbm is not None)
+        return f"Wi-Fi plan: {_limit_text(r)}"
+    if plan.conflicts:
+        more = f" (+{len(plan.conflicts) - 1} more)" if len(plan.conflicts) > 1 else ""
+        return f"Wi-Fi plan: {plan.conflicts[0]}{more}"
+    return None
