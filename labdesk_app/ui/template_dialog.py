@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayo
                                QTabBar, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import cfg_templates as CT
-from .dialogs import LabDeskDialog
+from .dialogs import LabDeskDialog, error
 
 SETTINGS_KEY = "templates/last"
 
@@ -32,6 +32,8 @@ class TemplateDialog(LabDeskDialog):
         self._edited: dict[str, str] = {}
         self._building = False
         self._saved = self._load()
+        self._note = ""
+        self._error = lambda title, text, detail="": error(self, title, text, detail)
         self.resize(980, 680)
 
         self.tabs = QTabBar()
@@ -167,9 +169,13 @@ class TemplateDialog(LabDeskDialog):
             it = self.rlist.item(i)
             k = it.data(Qt.UserRole)
             ok = self.by[k].vendor in t.vendors
-            it.setFlags((it.flags() | Qt.ItemIsEnabled) if ok else (it.flags() & ~Qt.ItemIsEnabled))
+            it.setToolTip("" if ok else f"{t.title} is Cisco proprietary: a Juniper router can't run it"
+                          + (f" (use {t.alt})" if t.alt else ""))
             it.setCheckState(Qt.Checked if ok and k in want else Qt.Unchecked)
         self.order = [k for k in want if self.by[k].vendor in t.vendors]
+        dropped = [self.by[k].label for k in want if self.by[k].vendor not in t.vendors]
+        self._note = (f"{', '.join(dropped)} unticked: {t.title} is Cisco proprietary, Juniper can't run it"
+                      + (f" (use {t.alt})" if t.alt else "")) if dropped else ""
         self._building = False
         self._refresh_choices(saved)
         self._edited.clear()
@@ -205,6 +211,16 @@ class TemplateDialog(LabDeskDialog):
         if self._building:
             return
         k = it.data(Qt.UserRole)
+        t = CT.TEMPLATES[self.tid]
+        if it.checkState() == Qt.Checked and self.by[k].vendor not in t.vendors:
+            self._building = True
+            it.setCheckState(Qt.Unchecked)
+            self._building = False
+            self._error(f"{t.title} on a Juniper router",
+                        f"{t.title} is a Cisco proprietary protocol: {self.by[k].label} is a Juniper router and "
+                        f"can't run it.",
+                        f"On Juniper use {t.alt} instead." if t.alt else "")
+            return
         if it.checkState() == Qt.Checked and k not in self.order:
             self.order.append(k)
         elif it.checkState() != Qt.Checked and k in self.order:
@@ -239,7 +255,7 @@ class TemplateDialog(LabDeskDialog):
                 ed.setToolTip("\n".join(p.notes))
         if 0 <= cur < self.preview.count():
             self.preview.setCurrentIndex(cur)
-        html = []
+        html = [f"<div style='color:#c88a00'>⚠ {_esc(self._note)}</div>"] if self._note else []
         for e in self.result_.errors:
             html.append(f"<div style='color:#d9534f'>✖ {_esc(e)}</div>")
         for w in self.result_.warnings:
@@ -280,8 +296,17 @@ class TemplateDialog(LabDeskDialog):
         return out
 
     def _done(self, which: str) -> None:
+        plans = self.final_plans(which)
+        for _k, label, vendor, lines in plans:
+            found = CT.proprietary_in(lines) if vendor == CT.JUNIPER else []
+            if found:
+                self._error("Cisco protocol on a Juniper router",
+                            f"{label} is a Juniper router: its config names "
+                            f"{', '.join(n for n, _a in found)}, which only Cisco routers run.",
+                            CT.proprietary_text(found, label) + ". Edit the lines of " + label + " and try again.")
+                return
         self.choice = which
-        self.plans_out = self.final_plans(which)
+        self.plans_out = plans
         self._save()
         self.accept()
 

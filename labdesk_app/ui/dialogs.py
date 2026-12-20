@@ -135,12 +135,18 @@ def confirm(parent, title: str, text: str, verb: str, *, destructive: bool = Tru
     return dlg.exec() == QDialog.Accepted
 
 
-def info(parent, title: str, text: str, detail: str = "", rich: bool = False) -> None:
+def error(parent, title: str, text: str, detail: str = "") -> None:
+    """An error the user has to acknowledge (red icon, one OK)."""
+    info(parent, title, text, detail, _icon=("dialog-error", "danger"))
+
+
+def info(parent, title: str, text: str, detail: str = "", rich: bool = False, _icon=("dialog-information", "accent")) \
+        -> None:
     dlg = LabDeskDialog(title, parent)
     row = QHBoxLayout()
     row.setSpacing(12)
     ic = QLabel()
-    ic.setPixmap(icons.pixmap("dialog-information", 32, None, dlg.devicePixelRatioF() or 1.0, role="accent"))
+    ic.setPixmap(icons.pixmap(_icon[0], 32, None, dlg.devicePixelRatioF() or 1.0, role=_icon[1]))
     ic.setFixedSize(32, 32)
     row.addWidget(ic, 0, Qt.AlignTop)
     col = QVBoxLayout()
