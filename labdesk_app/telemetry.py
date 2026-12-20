@@ -2076,6 +2076,30 @@ class TelemetryEngine:
                     [node_key])
         return ActionResult(True, text, {"saved": bool(saved is not None and saved.text)})
 
+    def configure_junos(self, node_key: str, lines: list[str], comment: str = "LabDesk template",
+                        dry_run: bool = False) -> ActionResult:
+        """Commit ``lines`` (set/delete only) on a vJunos over SSH - a user action (the caller asks first).
+        Lives outside the read-only probe (labdesk_app.junos_config); then re-reads the router at once."""
+        from . import junos_config as JC
+        n = self.topo.nodes.get(node_key) if self.topo else None
+        if n is None or not self._is_junos(node_key) or not n.booted:
+            return ActionResult(False, "not a running Juniper router")
+        host = self.kvm_mgmt.get(node_key)
+        if not host:
+            return ActionResult(False, "no management IP saved for the Juniper collector")
+        user, pw = self._junos_login(n)
+        if not user or not pw:
+            return ActionResult(False, self.JUNOS_NO_LOGIN)
+        writer = getattr(self, "junos_writer", None) or JC.apply_set_lines
+        r = writer(host, user, pw, list(lines), comment=comment, dry_run=dry_run)
+        if r.ok and not dry_run:
+            self._event("SIM", "sim", "ok", f"{n.label}: configuration committed ({len(lines)} lines)", [node_key])
+            try:
+                self.refresh_config(node_key)
+            except Exception:  # noqa: BLE001  (the next background read catches up)
+                pass
+        return ActionResult(r.ok, r.reason, {"compare": r.compare})
+
     def _label(self, nk: str | None) -> str:
         if not nk or not self.topo or nk not in self.topo.nodes:
             return nk or "?"

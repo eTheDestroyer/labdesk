@@ -558,6 +558,10 @@ class MainWindow(QMainWindow):
                                           "How often LabDesk reads the devices, what it reads, per-device options "
                                           "and your own show commands", icon="configure")
         vm.addAction(self.a_probe_settings)
+        self.a_templates = self._act("Configuration templates…", self.open_templates, "Ctrl+T",   # LabDesk: templates
+                                     "BGP / VRRP / DMVPN / SLA: tick routers, fill the fields, apply",
+                                     icon="document-edit")
+        vm.addAction(self.a_templates)
         self._build_console_menu(vm)
         vm.addSeparator()
         tm = vm.addMenu("Theme")
@@ -1879,6 +1883,47 @@ class MainWindow(QMainWindow):
         return {k: (n.label, n.vendor) for k, n in topo.nodes.items()
                 if n.vendor in ("cisco", "juniper") and (n.collected or (n.vendor == "juniper"
                                                                           and n.role.value == "router"))}
+
+    def open_templates(self, start: str = "bgp"):
+        """View ▸ Configuration templates… (LabDesk: templates): the routers come from the last poll and the
+        probe's facts; Apply / Remove types the lines on each router after one more confirmation."""
+        from .template_dialog import TemplateDialog, summary_text
+        if self.view_data is None:
+            self.notify("Open a lab first", "info")
+            return
+        routers, wires, opened = self.ctl.template_inputs(self.view_data)
+        if not routers:
+            self.notify("No Cisco / Juniper routers in this lab (or telemetry is off)", "info")
+            return
+        dlg = TemplateDialog(routers, wires, self, settings=self.settings, lab_id=self.view_data.lab_id,
+                             opened={k for k in opened}, start=start)
+        if dlg.exec() != QDialog.Accepted or not dlg.choice:
+            return
+        plans = [p for p in dlg.plans_out if p[3]]
+        if not plans:
+            self.notify("Nothing to change: every line is on the routers already", "info")
+            return
+        verb = "Apply" if dlg.choice == "apply" else "Remove"
+        who = ", ".join(p[1] for p in plans)
+        busy = [p[1] for p in plans if p[0] in opened]
+        if not confirm(self, f"{verb} template", f"{verb} this configuration on {who}?", verb,
+                       destructive=dlg.choice == "remove",
+                       detail=("Console open on " + ", ".join(busy) + ": the lines are typed on that line. "
+                               if busy else "") + "Cisco: typed in configure terminal, then write memory. "
+                       "Juniper: one commit (checked first, rolled back on any error).\n\n" + summary_text(plans)):
+            return
+        title = dlg.tabs.tabText(dlg.tabs.currentIndex())
+        self.log(f"Template {title}: {verb.lower()} on {who}…", tag="TEMPLATE")
+
+        def done(steps):
+            for ok_, text in steps:
+                self.log(f"Template {title}: {text}", "ok" if ok_ else "warn", tag="TEMPLATE")
+            bad = [t for ok_, t in steps if not ok_]
+            self.notify(f"Template {title}: " + ("done" if not bad else f"{len(bad)} router(s) failed - see the "
+                                                                          "event log"), "info" if not bad else "warn")
+            self.poll()
+        self.runner.submit(self.ctl.apply_template_plans, plans, f"LabDesk template {title} {verb.lower()}",
+                           on_done=done, on_error=self.on_error("Template", True))
 
     def open_probe_settings(self, key: str | None = None):
         """View ▸ Probe settings… (or right-click a device ▸ Probe settings for <label>…): intervals, protocol

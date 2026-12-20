@@ -1,0 +1,12 @@
+# >>> labdesk-lldp: pass LLDP over LabDesk's private VM <-> CML wires (libvirt networks labdesk-*)
+# Linux bridges drop 01:80:c2:00:00:0e by default; bit 14 of group_fwd_mask lets LLDP through, nothing else.
+case "$1" in
+  labdesk-*)
+    if [ "$2" = "started" ] || [ "$2" = "plugged" ]; then
+      br=$(sed -n "s/.*<bridge name=['\"]\([^'\"]*\)['\"].*/\1/p" | head -n 1)
+      [ -n "$br" ] && [ -w "/sys/class/net/$br/bridge/group_fwd_mask" ] && \
+        echo 0x4000 > "/sys/class/net/$br/bridge/group_fwd_mask"
+    fi
+    exit 0 ;;
+esac
+# <<< labdesk-lldp
