@@ -174,7 +174,8 @@ def test_dmvpn_hub_spokes_phase3_eigrp():
 
 def test_dmvpn_refusals():
     routers, wires = lab()
-    assert "Cisco only" in render("dmvpn", {"routers": ["r5", "r6"]}, routers, wires).errors[0]
+    assert "DMVPN is Cisco proprietary: R6 (Juniper)" in render("dmvpn", {"routers": ["r5", "r6"]},
+                                                                routers, wires).errors[0]
     assert "overlaps" in render("dmvpn", {"routers": ["r1", "r2"], "net": "10.0.0.0/8"}, routers, wires).errors[0]
     assert "already exists" in render("dmvpn", {"routers": ["r1", "r3"], "tunnel": 100}, routers, wires).errors[0]
     assert render("dmvpn", {"routers": ["r1", "r2"], "net": "172.16.0.1/24"}, routers, wires).errors
@@ -294,7 +295,8 @@ def test_dialog_ticks_renders_edits_and_returns_plans():
     assert dlg2.widgets["wire"].count() == 1 and dlg2.result_.ok
     dlg2.tabs.setCurrentIndex(dlg2.tab_ids.index("dmvpn"))
     r6 = next(dlg2.rlist.item(i) for i in range(dlg2.rlist.count()) if dlg2.rlist.item(i).data(Qt.UserRole) == "r6")
-    assert not (r6.flags() & Qt.ItemIsEnabled)
+    assert r6.checkState() == Qt.Unchecked and "r6" not in dlg2.order        # unticked on the Cisco-only tab
+    assert "R6 unticked: DMVPN is Cisco proprietary" in dlg2.msgs.text()
     dlg.deleteLater(), dlg2.deleteLater()
     app.processEvents()
 
@@ -355,7 +357,7 @@ def test_ospf_existing_process_and_other_process():
 
 def test_hsrp_cisco_only_and_versions():
     routers, wires = lab()
-    assert "Cisco only" in render("hsrp", {"routers": ["r5", "r6"]}, routers, wires).errors[0]
+    assert "use VRRP there" in render("hsrp", {"routers": ["r5", "r6"]}, routers, wires).errors[0]
     for r in routers[:2]:
         for i in r.ifaces:
             if not i.loopback:
@@ -465,7 +467,7 @@ def test_dialog_new_tabs_router_picker_and_none():
     routers, wires = lab()
     dlg = TemplateDialog(routers, wires, start="static")
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == \
-        ["BGP", "OSPF", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
+        ["BGP", "OSPF", "EIGRP", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
     for i in range(dlg.rlist.count()):
         if dlg.rlist.item(i).data(Qt.UserRole) in ("r1", "r2", "r3"):
             dlg.rlist.item(i).setCheckState(Qt.Checked)
@@ -486,3 +488,95 @@ def test_acl_defaults_when_not_given():
     routers, wires = lab()
     p2 = plan(render("acl", {"routers": ["r2"], "proto": "bogus"}, routers, wires), "r2")
     assert p2.lines[1] == " 10 deny icmp any any"
+
+
+
+# ------------------------------------------------------------------------- Cisco-proprietary on Juniper
+
+@pytest.mark.parametrize("line,name", [
+    ("set protocols eigrp 100", "EIGRP"), ("router eigrp 100", "EIGRP"), (" standby 1 ip 10.0.0.3", "HSRP"),
+    ("standby version 2", "HSRP"), ("set protocols glbp", "GLBP"), (" ip nhrp nhs 1.1.1.1", "DMVPN (NHRP)"),
+    ("set protocols cdp", "CDP"), ("vtp mode transparent", "VTP"), (" channel-group 1 mode desirable pagp", "PAgP"),
+])
+def test_proprietary_found(line, name):
+    assert name in [n for n, _a in T.proprietary_in([line])]
+
+
+@pytest.mark.parametrize("line", [
+    'set interfaces ge-0/0/0 description "to the DMVPN hub, EIGRP side"', "set protocols lldp interface all",
+    "set protocols vrrp", "set chassis redundancy graceful-switchover", "set protocols ospf area 0.0.0.0",
+    "set routing-options static route 0.0.0.0/0 next-hop 10.0.56.1",
+])
+def test_proprietary_not_found(line):
+    assert T.proprietary_in([line]) == []
+
+
+def test_eigrp_tab_cisco_and_juniper_error():
+    routers, wires = lab()
+    res = render("eigrp", {"routers": ["r1", "r2", "r3"], "asn": 100}, routers, wires)
+    assert res.ok, res.errors
+    p1 = plan(res, "r1")
+    assert p1.lines == ["router eigrp 100", " eigrp router-id 1.1.1.1", " network 10.0.12.1 0.0.0.0",
+                        " network 10.0.13.1 0.0.0.0", " network 1.1.1.1 0.0.0.0", " no auto-summary"]
+    assert p1.undo == ["no router eigrp 100"]
+    bad = render("eigrp", {"routers": ["r5", "r6"]}, routers, wires)
+    assert not bad.ok and not bad.plans
+    assert bad.errors == ["EIGRP is Cisco proprietary: R6 (Juniper) can't run it - untick it and use OSPF or BGP "
+                          "there"]
+    routers[0].config = "router eigrp 100\n network 1.1.1.1 0.0.0.0\n!\nrouter eigrp 7\n!\n"
+    res = render("eigrp", {"routers": ["r1", "r2"], "asn": 100}, routers, wires)
+    assert plan(res, "r1").undo == ["router eigrp 100", " no network 10.0.12.1 0.0.0.0"]
+    assert any("already runs EIGRP AS 7" in w for w in res.warnings)
+
+
+def test_junos_writer_refuses_proprietary():
+    from labdesk_app import junos_config as J
+    with pytest.raises(ValueError, match="EIGRP is Cisco proprietary: Junos can't run it"):
+        J.check_line("set protocols eigrp 100 interface ge-0/0/0")
+    r = J.apply_set_lines("h", "u", "p", ["set protocols ospf area 0 interface ge-0/0/0.0",
+                                          "set protocols eigrp 100"])
+    assert not r.ok and "EIGRP" in r.reason                         # refused before any SSH connection
+
+
+def test_dialog_pops_error_for_juniper_on_cisco_tab_and_on_edited_lines():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui.template_dialog import TemplateDialog
+    app = QApplication.instance() or QApplication([])
+    routers, wires = lab()
+    dlg = TemplateDialog(routers, wires, start="eigrp")
+    popups = []
+    dlg._error = lambda title, text, detail="": popups.append((title, text, detail))
+    items = {dlg.rlist.item(i).data(Qt.UserRole): dlg.rlist.item(i) for i in range(dlg.rlist.count())}
+    assert items["r6"].flags() & Qt.ItemIsEnabled                    # tickable, so the user gets told why not
+    items["r6"].setCheckState(Qt.Checked)
+    assert popups and popups[0][0] == "EIGRP on a Juniper router"
+    assert "R6 is a Juniper router" in popups[0][1] and "OSPF or BGP" in popups[0][2]
+    assert items["r6"].checkState() == Qt.Unchecked and dlg.order == []
+    # OSPF tab: R6 is fine; typing EIGRP into its preview is refused on Apply
+    dlg.tabs.setCurrentIndex(dlg.tab_ids.index("ospf"))
+    items["r5"].setCheckState(Qt.Checked)
+    items["r6"].setCheckState(Qt.Checked)
+    dlg._render()
+    assert dlg.result_.ok
+    ed = next(dlg.preview.widget(i) for i in range(dlg.preview.count()) if dlg.preview.widget(i).property("plan_key")
+              == "r6")
+    ed.setPlainText(ed.toPlainText() + "\nset protocols eigrp 100 interface ge-0/0/0.0")
+    dlg._done("apply")
+    assert dlg.choice is None and popups[-1][0] == "Cisco protocol on a Juniper router"
+    assert "EIGRP" in popups[-1][1]
+    dlg.deleteLater()
+    app.processEvents()
+
+
+def test_error_popup_builds():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui import dialogs
+    app = QApplication.instance() or QApplication([])
+    QTimer.singleShot(50, lambda: [w.accept() for w in app.topLevelWidgets() if isinstance(w, dialogs.QDialog)])
+    dialogs.error(None, "EIGRP on a Juniper router", "R6 can't run it", "use OSPF or BGP")

@@ -30,6 +30,10 @@ PROMPT_OP = re.compile(r"\n\S+@\S+> ?$")
 
 
 def check_line(line: str) -> str:
+    from .cfg_templates import proprietary_in, proprietary_text
+    found = proprietary_in([line])
+    if found:
+        raise ValueError(proprietary_text(found, "Junos") + f": {line.strip()!r}")
     s = " ".join(line.split())
     if not _LINE.match(s) or _BAD.search(s):
         raise ValueError(f"not a plain set/delete/insert line: {line!r}")

@@ -128,6 +128,41 @@ class Template:
     fields: list[Field]
     vendors: tuple = VENDORS
     blurb: str = ""
+    alt: str = ""             # Cisco-only template: what a Juniper router uses instead
+
+
+# Cisco-proprietary protocols: Junos has none of them.  keyword -> (name, what Junos uses instead)
+PROPRIETARY: dict[str, tuple[str, str]] = {
+    "eigrp": ("EIGRP", "OSPF or BGP"),
+    "hsrp": ("HSRP", "VRRP"),
+    "glbp": ("GLBP", "VRRP"),
+    "nhrp": ("DMVPN (NHRP)", "GRE / IPsec tunnels with OSPF or BGP"),
+    "dmvpn": ("DMVPN", "GRE / IPsec tunnels with OSPF or BGP"),
+    "cdp": ("CDP", "LLDP"),
+    "vtp": ("VTP", "the VLANs set on each switch"),
+    "pagp": ("PAgP", "LACP"),
+}
+_IOS_HSRP = re.compile(r"^\s*(no\s+)?standby\s+(\d+|version)\b", re.I)
+
+
+def proprietary_in(lines) -> list[tuple[str, str]]:
+    """The Cisco-proprietary protocols named in ``lines`` (Junos set lines or IOS lines typed by hand), as
+    [(name, what Junos uses instead)].  Quoted text and descriptions are not looked at."""
+    found: list[tuple[str, str]] = []
+    for line in lines:
+        bare = re.sub(r'"[^"]*"', "", line)
+        bare = re.split(r"\b(?:description|annotate)\b", bare, maxsplit=1, flags=re.I)[0]
+        hits = [PROPRIETARY[t] for t in re.findall(r"[a-z0-9]+", bare.lower()) if t in PROPRIETARY]
+        if _IOS_HSRP.match(bare):
+            hits.append(PROPRIETARY["hsrp"])
+        for h in hits:
+            if h not in found:
+                found.append(h)
+    return found
+
+
+def proprietary_text(found: list[tuple[str, str]], who: str = "Juniper") -> str:
+    return "; ".join(f"{n} is Cisco proprietary: {who} can't run it (use {alt})" for n, alt in found)
 
 
 TEMPLATES: dict[str, Template] = {
@@ -158,7 +193,14 @@ TEMPLATES: dict[str, Template] = {
         Field("routing", "Routing over the tunnel", "choice", "eigrp",
               choices=(("none", "None"), ("eigrp", "EIGRP (tunnel + loopbacks)"))),
         Field("eigrp_as", "EIGRP AS", "int", 100, lo=1, hi=65535),
-    ], vendors=(CISCO,), blurb="mGRE + NHRP. Cisco IOS only (Junos has no DMVPN)."),
+    ], vendors=(CISCO,), alt="GRE / IPsec tunnels with OSPF or BGP",
+        blurb="mGRE + NHRP. Cisco IOS only (Junos has no DMVPN)."),
+    "eigrp": Template("eigrp", "EIGRP", [
+        Field("asn", "AS number", "int", 100, lo=1, hi=65535),
+        Field("links", "Run on the cables between the ticked routers", "bool", True),
+        Field("lo", "Advertise the loopbacks", "bool", True),
+    ], vendors=(CISCO,), alt="OSPF or BGP",
+        blurb="EIGRP on the cables between the ticked routers, exact interface addresses only. Cisco only."),
     "ospf": Template("ospf", "OSPF", [
         Field("pid", "Process id (Cisco)", "int", 1, lo=1, hi=65535),
         Field("area", "Area", "int", 0, lo=0, hi=4294967295),
@@ -175,7 +217,8 @@ TEMPLATES: dict[str, Template] = {
         Field("prio", "Priority of the first router (active)", "int", 110, lo=1, hi=255),
         Field("preempt", "Preempt", "bool", True),
         Field("widen", "Widen a full /30 to /29 (both ends keep their address)", "bool", False),
-    ], vendors=(CISCO,), blurb="Cisco's shared gateway on one cable; the first router ticked is the active one."),
+    ], vendors=(CISCO,), alt="VRRP",
+        blurb="Cisco's shared gateway on one cable; the first router ticked is the active one."),
     "static": Template("static", "Static", [
         Field("dest", "Destination", "prefix", "", help="A network, e.g. 192.0.2.0/24 or 0.0.0.0/0 (default)."),
         Field("via", "Toward router", "router", None, optional=True,
@@ -214,7 +257,8 @@ TEMPLATES: dict[str, Template] = {
 }
 
 
-TEMPLATES = {k: TEMPLATES[k] for k in ("bgp", "ospf", "vrrp", "hsrp", "dmvpn", "sla", "static", "acl")}
+TEMPLATES = {k: TEMPLATES[k] for k in ("bgp", "ospf", "eigrp", "vrrp", "hsrp", "dmvpn", "sla", "static",
+                                        "acl")}
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -509,7 +553,7 @@ def _dmvpn(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
     f = {x.id: x for x in t.fields}
     juni = [r.label for r in sel if r.vendor != CISCO]
     if juni:
-        res.errors.append(f"DMVPN is Cisco only: untick {', '.join(juni)}")
+        res.errors.append(f"DMVPN is Cisco proprietary: {', '.join(juni)} (Juniper) can't run it - untick it")
         return
     if len(sel) < 2:
         res.errors.append("DMVPN needs a hub and at least one spoke")
@@ -911,8 +955,48 @@ def _acl(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
         res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
 
 
+# ------------------------------------------------------------------------------------------------ EIGRP
+
+def _eigrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["eigrp"].fields}
+    asn = _int(params, f["asn"], res.errors)
+    if asn is None:
+        return
+    links, lo = bool(params.get("links", True)), bool(params.get("lo", True))
+    if not links and not lo:
+        res.errors.append("tick the cables, the loopbacks or both")
+        return
+    cables = _wires_between([r.key for r in sel], wires) if links else []
+    if links and len(sel) > 1 and not cables:
+        res.warnings.append("no cables between the ticked routers: only the loopbacks are advertised")
+    for r in sel:
+        ifs = _cable_ifaces(r, cables)
+        loi = _lo_iface(r) if lo else None
+        if not ifs and loi is None:
+            res.warnings.append(f"{r.label}: nothing to run EIGRP on (no cable to a ticked router, no loopback)")
+            continue
+        procs = re.findall(r"^router eigrp (\d+)", r.config, re.M)
+        other = [x for x in procs if int(x) != asn]
+        if other:
+            res.warnings.append(f"{r.label} already runs EIGRP AS {other[0]}: routers only become neighbours "
+                                f"within the same AS (use {other[0]} to extend it)")
+        sec, new = f"router eigrp {asn}", str(asn) not in procs
+        lines = [sec]
+        if new and r.loopback:
+            lines.append(f" eigrp router-id {r.loopback}")
+        nets = [f"network {i.ip} 0.0.0.0" for i in ifs + ([loi] if loi else [])]
+        lines += [" " + n for n in nets]
+        if new:
+            lines.append(" no auto-summary")
+        undo = [f"no {sec}"] if new else ([sec] + [" no " + n for n in nets if not _had(r, n, sec)])
+        if undo == [sec]:
+            undo = []
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo,
+                                    [f"AS {asn}: " + ", ".join(_short(i.name) for i in ifs + ([loi] if loi else []))]))
+
+
 _RENDER = {"bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla, "ospf": _ospf, "hsrp": _hsrp,
-           "static": _static, "acl": _acl}
+           "static": _static, "acl": _acl, "eigrp": _eigrp}
 
 
 def render(template_id: str, params: dict, routers: list[Router], wires: list[Wire]) -> Result:
@@ -926,8 +1010,9 @@ def render(template_id: str, params: dict, routers: list[Router], wires: list[Wi
     t = TEMPLATES[template_id]
     bad = [r.label for r in sel if r.vendor not in t.vendors]
     if bad:
-        res.errors.append(f"{t.title} is Cisco only: untick {', '.join(bad)}" if t.vendors == (CISCO,)
-                          else f"{t.title} is not available for {', '.join(bad)}")
+        res.errors.append(f"{t.title} is Cisco proprietary: {', '.join(bad)} (Juniper) can't run it - untick "
+                          f"{'it' if len(bad) == 1 else 'them'}" + (f" and use {t.alt} there" if t.alt else "")
+                          if t.vendors == (CISCO,) else f"{t.title} is not available for {', '.join(bad)}")
         return res
     _RENDER[template_id](params, sel, wires, res)
     return res
