@@ -97,6 +97,7 @@ class Field:
     help: str = ""
     lo: int | None = None
     hi: int | None = None
+    optional: bool = False    # router / wire field: may be left at "(none)"
 
 
 @dataclass
@@ -158,6 +159,51 @@ TEMPLATES: dict[str, Template] = {
               choices=(("none", "None"), ("eigrp", "EIGRP (tunnel + loopbacks)"))),
         Field("eigrp_as", "EIGRP AS", "int", 100, lo=1, hi=65535),
     ], vendors=(CISCO,), blurb="mGRE + NHRP. Cisco IOS only (Junos has no DMVPN)."),
+    "ospf": Template("ospf", "OSPF", [
+        Field("pid", "Process id (Cisco)", "int", 1, lo=1, hi=65535),
+        Field("area", "Area", "int", 0, lo=0, hi=4294967295),
+        Field("links", "Run on the cables between the ticked routers", "bool", True),
+        Field("lo", "Advertise the loopbacks (passive)", "bool", True),
+        Field("p2p", "Cables as point-to-point (no DR election)", "bool", True),
+    ], blurb="OSPF on the cables between the ticked routers, exact interface addresses only."),
+    "hsrp": Template("hsrp", "HSRP", [
+        Field("wire", "Cable", "wire", None, help="HSRP runs on one cable between two of the selected routers."),
+        Field("version", "Version", "choice", "2", choices=(("1", "Version 1 (groups 0-255)"),
+                                                            ("2", "Version 2 (groups 0-4095)"))),
+        Field("group", "Group", "int", 1, lo=0, hi=4095),
+        Field("vip", "Virtual address", "ip", "", help="Empty: the first free address of the cable's subnet."),
+        Field("prio", "Priority of the first router (active)", "int", 110, lo=1, hi=255),
+        Field("preempt", "Preempt", "bool", True),
+        Field("widen", "Widen a full /30 to /29 (both ends keep their address)", "bool", False),
+    ], vendors=(CISCO,), blurb="Cisco's shared gateway on one cable; the first router ticked is the active one."),
+    "static": Template("static", "Static", [
+        Field("dest", "Destination", "prefix", "", help="A network, e.g. 192.0.2.0/24 or 0.0.0.0/0 (default)."),
+        Field("via", "Toward router", "router", None, optional=True,
+              help="The next hop is that router's address on the cable to it (it gets no route itself)."),
+        Field("nh", "Next hop address", "ip", "", help="Instead of 'Toward': one address for every ticked router. "
+                                                      "Both empty: the far end of the router's one cable to "
+                                                      "another ticked router."),
+        Field("ad", "Distance (IOS) / preference (Junos)", "int", None, lo=1, hi=255,
+              help="Empty: the default (1 / 5). Higher = a floating backup route."),
+        Field("track", "Track object (IOS)", "int", None, lo=1, hi=1000,
+              help="Empty: none. The number of an SLA tab track: the route goes away when the probe fails."),
+    ], blurb="One static route on each ticked router."),
+    "acl": Template("acl", "ACL", [
+        Field("name", "Name", "text", "LD-ACL", help="Letters, digits, - and _ (Cisco named ACL / Junos filter)."),
+        Field("action", "Action", "choice", "deny", choices=(("deny", "Deny"), ("permit", "Permit"))),
+        Field("proto", "Protocol", "choice", "icmp", choices=(("ip", "Any IP"), ("icmp", "ICMP"), ("tcp", "TCP"),
+                                                               ("udp", "UDP"))),
+        Field("src", "Source", "prefix", "any", help="A network or 'any'."),
+        Field("dst", "Destination", "prefix", "any", help="A network or 'any'."),
+        Field("port", "Destination port (TCP/UDP)", "int", None, lo=1, hi=65535),
+        Field("seq", "Rule number", "int", 10, lo=1, hi=9999),
+        Field("rest", "Permit everything else", "bool", True,
+              help="Off: an ACL ends with an implicit deny, so all other traffic on that interface stops."),
+        Field("where", "Apply on", "choice", "none", choices=(("none", "Nowhere (just define it)"),
+                                                               ("in", "The cable's ends, inbound"),
+                                                               ("out", "The cable's ends, outbound"))),
+        Field("wire", "Cable", "wire", None, optional=True),
+    ], blurb="One rule (+ permit the rest) as a Cisco named ACL / Junos firewall filter."),
     "sla": Template("sla", "SLA", [
         Field("target", "Target address", "ip", "", help="Empty: each router pings the far end of its first cable "
                                                          "to another selected router."),
@@ -166,6 +212,9 @@ TEMPLATES: dict[str, Template] = {
         Field("track", "Add a track object (IOS)", "bool", True),
     ], blurb="A ping probe: IOS IP SLA (+ track), Junos RPM."),
 }
+
+
+TEMPLATES = {k: TEMPLATES[k] for k in ("bgp", "ospf", "vrrp", "hsrp", "dmvpn", "sla", "static", "acl")}
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -183,6 +232,12 @@ def _int(params: dict, f: Field, errors: list[str]) -> int | None:
         errors.append(f"{f.label}: must be {f.lo}..{f.hi}")
         return None
     return n
+
+
+def _choice(params: dict, f: Field) -> str:
+    """The chosen value when it is one of the field's choices, else the field's default."""
+    v = params.get(f.id, f.default)
+    return v if v in {c[0] for c in f.choices} else f.default
 
 
 def _ip(params: dict, fid: str, label: str, errors: list[str]) -> ipaddress.IPv4Address | None:
@@ -340,20 +395,33 @@ def _bgp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
 # ------------------------------------------------------------------------------------------------- VRRP
 
 def _vrrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
-    t = TEMPLATES["vrrp"]
+    _fhrp(params, sel, wires, res, "vrrp")
+
+
+def _hsrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    _fhrp(params, sel, wires, res, "hsrp")
+
+
+def _fhrp(params, sel: list[Router], wires: list[Wire], res: Result, proto: str) -> None:
+    t = TEMPLATES[proto]
+    name = t.title
     f = {x.id: x for x in t.fields}
     by = {r.key: r for r in sel}
     cands = _wires_between([r.key for r in sel], wires)
     wid = params.get("wire")
     w = next((x for x in cands if wire_id(x, by) == wid), cands[0] if len(cands) == 1 and not wid else None)
     if w is None:
-        res.errors.append("pick the cable to run VRRP on" if cands else
-                          "VRRP needs two selected routers with a cable between them")
+        res.errors.append(f"pick the cable to run {name} on" if cands else
+                          f"{name} needs two selected routers with a cable between them")
         return
     group = _int(params, f["group"], res.errors)
     prio = _int(params, f["prio"], res.errors)
     vip = _ip(params, "vip", f["vip"].label, res.errors)
     if group is None or prio is None:
+        return
+    v2 = proto == "hsrp" and str(params.get("version", "2")) == "2"
+    if proto == "hsrp" and not v2 and group > 255:
+        res.errors.append("HSRP version 1 groups are 0-255: pick version 2 or a smaller group")
         return
     order = [r.key for r in sel if r.key in (w.a, w.b)]          # ticked order: the first is the master
     ends = {w.a: by[w.a].iface(w.a_if), w.b: by[w.b].iface(w.b_if)}
@@ -395,9 +463,15 @@ def _vrrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
             lines = [f"interface {i.name}"]
             if widened:
                 lines.append(f" ip address {i.ip} {_mask(plen)}")
-            lines += [f" vrrp {group} description LabDesk VRRP {group}", f" vrrp {group} ip {vip}",
-                      f" vrrp {group} priority {p}", f" {'' if pre else 'no '}vrrp {group} preempt"]
-            undo = [f"interface {i.name}", f" no vrrp {group}"]
+            if proto == "hsrp":
+                lines += ([" standby version 2"] if v2 else []) + [
+                    f" standby {group} ip {vip}", f" standby {group} priority {p}",
+                    f" {'' if pre else 'no '}standby {group} preempt"]
+                undo = [f"interface {i.name}", f" no standby {group}"]
+            else:
+                lines += [f" vrrp {group} description LabDesk VRRP {group}", f" vrrp {group} ip {vip}",
+                          f" vrrp {group} priority {p}", f" {'' if pre else 'no '}vrrp {group} preempt"]
+                undo = [f"interface {i.name}", f" no vrrp {group}"]
         else:
             phys, unit = _junos_unit(i.name)
             base = f"set interfaces {phys} unit {unit} family inet address {i.ip}/{plen}"
@@ -408,7 +482,8 @@ def _vrrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
                       f"{base} vrrp-group {group} accept-data"]
             lines.append(f"{base} vrrp-group {group} preempt" if pre else f"{base} vrrp-group {group} no-preempt")
             undo = [f"delete interfaces {phys} unit {unit} family inet address {i.ip}/{plen} vrrp-group {group}"]
-        notes = [f"{'master' if k == order[0] else 'backup'} (priority {p}) on {_short(i.name)}"]
+        roles = ("active", "standby") if proto == "hsrp" else ("master", "backup")
+        notes = [f"{roles[0] if k == order[0] else roles[1]} (priority {p}) on {_short(i.name)}"]
         if widened:
             notes.append(f"{_short(i.name)} widened to /{plen}; the remove lines keep /{plen}")
         res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
@@ -573,7 +648,271 @@ def _sla(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
                                     [f"pings {tgt} every {freq} s" + (f" from {_short(src.name)}" if src else "")]))
 
 
-_RENDER = {"bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla}
+# ------------------------------------------------------------------------------------------------- OSPF
+
+def _junos_has(r: Router, prefix: str) -> bool:
+    return re.search(rf"^{re.escape(prefix)}(\s|$)", r.config, re.M) is not None
+
+
+def _cable_ifaces(r: Router, cables: list[Wire]) -> list[Iface]:
+    out: list[Iface] = []
+    for w in cables:
+        if r.key in (w.a, w.b):
+            i = r.iface(w.a_if if w.a == r.key else w.b_if)
+            if i is not None and i.ip and i not in out:
+                out.append(i)
+    return out
+
+
+def _lo_iface(r: Router) -> Iface | None:
+    return next((i for i in r.ifaces if i.loopback and i.ip == r.loopback), None) if r.loopback else None
+
+
+def _ospf(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["ospf"].fields}
+    pid, area = _int(params, f["pid"], res.errors), _int(params, f["area"], res.errors)
+    if pid is None or area is None:
+        return
+    links, lo, p2p = bool(params.get("links", True)), bool(params.get("lo", True)), bool(params.get("p2p", True))
+    if not links and not lo:
+        res.errors.append("tick the cables, the loopbacks or both")
+        return
+    cables = _wires_between([r.key for r in sel], wires) if links else []
+    if links and len(sel) > 1 and not cables:
+        res.warnings.append("no cables between the ticked routers: only the loopbacks are advertised")
+    ar = str(ipaddress.IPv4Address(area))
+    for r in sel:
+        ifs = _cable_ifaces(r, cables)
+        loi = _lo_iface(r) if lo else None
+        if not ifs and loi is None:
+            res.warnings.append(f"{r.label}: nothing to run OSPF on (no cable to a ticked router, no loopback)")
+            continue
+        notes = [f"area {area}: " + ", ".join(_short(i.name) for i in ifs + ([loi] if loi else []))]
+        if r.vendor == CISCO:
+            procs = re.findall(r"^router ospf (\d+)", r.config, re.M)
+            other = [x for x in procs if int(x) != pid]
+            if other:
+                res.warnings.append(f"{r.label} already runs OSPF process {other[0]}: this adds process {pid} "
+                                    f"(use {other[0]} to extend the running one)")
+            sec, new = f"router ospf {pid}", str(pid) not in procs
+            lines = [sec]
+            if new and r.loopback:
+                lines.append(f" router-id {r.loopback}")
+            nets = [f"network {i.ip} 0.0.0.0 area {area}" for i in ifs + ([loi] if loi else [])]
+            lines += [" " + n for n in nets]
+            undo = [f"no {sec}"] if new else ([sec] + [" no " + n for n in nets if not _had(r, n, sec)])
+            if undo == [sec]:
+                undo = []
+            for i in ifs if p2p else []:
+                lines += [f"interface {i.name}", " ip ospf network point-to-point"]
+                if not _had(r, "ip ospf network point-to-point", f"interface {i.name}"):
+                    undo += [f"interface {i.name}", " no ip ospf network point-to-point"]
+        else:
+            base = f"set protocols ospf area {ar} interface"
+            lines, undo = [], []
+            if r.loopback and not _junos_has(r, "set routing-options router-id"):
+                lines.append(f"set routing-options router-id {r.loopback}")
+            for i in ifs:
+                n = ".".join(_junos_unit(i.name))
+                lines.append(f"{base} {n}" + (" interface-type p2p" if p2p else ""))
+                if not _junos_has(r, f"{base} {n}"):
+                    undo.append(f"delete protocols ospf area {ar} interface {n}")
+            if loi is not None:
+                n = ".".join(_junos_unit(loi.name))
+                lines.append(f"{base} {n} passive")
+                if not _junos_has(r, f"{base} {n}"):
+                    undo.append(f"delete protocols ospf area {ar} interface {n}")
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
+
+
+# ----------------------------------------------------------------------------------------------- Static
+
+def _prefix(params: dict, fid: str, label: str, errors: list[str], any_ok: bool = False):
+    v = str(params.get(fid) or "").strip()
+    if not v:
+        return None
+    if any_ok and v.lower() == "any":
+        return "any"
+    try:
+        return ipaddress.IPv4Network(v if "/" in v else f"{v}/32", strict=True)
+    except ValueError as e:
+        errors.append(f"{label}: {e}")
+        return None
+
+
+def _far_end(r: Router, other: Router, cables: list[Wire]) -> str | None:
+    for w in cables:
+        if {w.a, w.b} == {r.key, other.key}:
+            i = other.iface(w.b_if if w.a == r.key else w.a_if)
+            if i is not None and i.ip:
+                return i.ip
+    return None
+
+
+def _static(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["static"].fields}
+    dest = _prefix(params, "dest", f["dest"].label, res.errors)
+    nh = _ip(params, "nh", f["nh"].label, res.errors)
+    ad, track = _int(params, f["ad"], res.errors), _int(params, f["track"], res.errors)
+    if res.errors:
+        return
+    if dest is None:
+        res.errors.append("give the destination network (0.0.0.0/0 for a default route)")
+        return
+    by = {r.key: r for r in sel}
+    via = by.get(params.get("via") or "")
+    if via is not None and nh is not None:
+        res.errors.append("give either 'Toward router' or a next hop address, not both")
+        return
+    cables = _wires_between(list(by), wires)
+    for r in sel:
+        if via is not None and r.key == via.key:
+            res.warnings.append(f"{r.label} is the next hop router: no route on it")
+            continue
+        if dest.prefixlen and any(i.net is not None and dest.subnet_of(i.net) for i in r.ifaces):
+            res.warnings.append(f"{r.label} is on {dest} itself: no route on it")
+            continue
+        if nh is not None:
+            hop = str(nh)
+            if not any(i.net is not None and nh in i.net for i in r.ifaces):
+                res.warnings.append(f"{r.label}: {hop} is not on a connected network (a recursive route)")
+        elif via is not None:
+            hop = _far_end(r, via, cables)
+            if hop is None:
+                res.errors.append(f"{r.label} has no cable to {via.label}")
+                continue
+        else:
+            hops = [h for o in sel if o.key != r.key for h in [_far_end(r, o, cables)] if h]
+            if len(hops) != 1:
+                res.errors.append(f"{r.label}: " + ("no cable to another ticked router" if not hops else
+                                                    "several cables to the ticked routers")
+                                  + ": pick 'Toward router' or give the next hop")
+                continue
+            hop = hops[0]
+        if r.vendor == CISCO:
+            route = f"ip route {dest.network_address} {dest.netmask} {hop}"
+            line = route + (f" {ad}" if ad else "") + (f" track {track}" if track else "")
+            if track and not re.search(rf"^track {track} ", r.config, re.M):
+                res.warnings.append(f"{r.label}: track {track} is not configured (add it with the SLA tab): "
+                                    "the route stays out until it exists and is up")
+            lines, undo = [line], ([] if _had(r, line) else [f"no {route}"])
+        else:
+            if track:
+                res.warnings.append(f"{r.label}: Junos has no track objects; the route is added without it")
+            base = f"set routing-options static route {dest}"
+            lines = [f"{base} next-hop {hop}"] + ([f"{base} preference {ad}"] if ad else [])
+            if _junos_has(r, f"{base} next-hop {hop}"):
+                undo = []
+            elif _junos_has(r, base):                        # the route was there with another next hop
+                undo = [f"delete routing-options static route {dest} next-hop {hop}"]
+            else:
+                undo = [f"delete routing-options static route {dest}"]
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, [f"{dest} via {hop}"]))
+
+
+# -------------------------------------------------------------------------------------------------- ACL
+
+_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,30}$")
+
+
+def _acl_addr(x) -> str:
+    if x == "any":
+        return "any"
+    if x.prefixlen == 32:
+        return f"host {x.network_address}"
+    return f"{x.network_address} {x.hostmask}"
+
+
+def _acl(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["acl"].fields}
+    name = str(params.get("name", f["name"].default) or "").strip()
+    if not _NAME.match(name):
+        res.errors.append("Name: a letter, then letters, digits, - or _ (up to 31)")
+    action, proto = _choice(params, f["action"]), _choice(params, f["proto"])
+    src = _prefix(params, "src", f["src"].label, res.errors, any_ok=True) or "any"
+    dst = _prefix(params, "dst", f["dst"].label, res.errors, any_ok=True) or "any"
+    port, seq = _int(params, f["port"], res.errors), _int(params, f["seq"], res.errors)
+    if port is not None and proto not in ("tcp", "udp"):
+        res.errors.append("a port needs TCP or UDP")
+    if res.errors or seq is None:
+        return
+    rest = bool(params.get("rest", True))
+    where = _choice(params, f["where"])
+    by = {r.key: r for r in sel}
+    applied: dict[str, Iface] = {}
+    if where != "none":
+        cands = _wires_between(list(by), wires)
+        wid = params.get("wire")
+        w = next((x for x in cands if wire_id(x, by) == wid), cands[0] if len(cands) == 1 and not wid else None)
+        if w is None:
+            res.errors.append("pick the cable to apply the ACL on" if cands else
+                              "applying needs two ticked routers with a cable between them (or 'Nowhere')")
+            return
+        for k, ifn in ((w.a, w.a_if), (w.b, w.b_if)):
+            i = by[k].iface(ifn)
+            if i is None:
+                res.errors.append(f"{by[k].label}: interface {ifn} not read yet")
+                return
+            applied[k] = i
+        if not rest:
+            res.warnings.append(f"'Permit everything else' is off: all other {where}bound traffic on "
+                                f"{wire_id(w, by)} stops (OSPF/BGP over that cable too)")
+    rule = f"{action} {proto} {_acl_addr(src)} {_acl_addr(dst)}" + (f" eq {port}" if port else "")
+    for r in sel:
+        i = applied.get(r.key)
+        notes = [rule + (f", {where}bound on {_short(i.name)}" if i else ", defined only")]
+        if r.vendor == CISCO:
+            sec = f"ip access-list extended {name}"
+            existed = re.search(rf"^{re.escape(sec)}\s*$", r.config, re.M) is not None
+            lines, undo = [sec], []
+            if _had(r, rule, sec):
+                notes.append("the rule is there already")
+            else:
+                lines.append(f" {seq} {rule}")
+                if existed:
+                    undo += [sec, f" no {rule}"]
+            if rest and not _had(r, "permit ip any any", sec):
+                lines.append(" 10000 permit ip any any")
+            if i is not None:
+                ag = f"ip access-group {name} {where}"
+                lines += [f"interface {i.name}", f" {ag}"]
+                if not _had(r, ag, f"interface {i.name}"):
+                    undo = [f"interface {i.name}", f" no {ag}"] + undo
+            if not existed:
+                undo.append(f"no {sec}")
+        else:
+            fb = f"set firewall family inet filter {name}"
+            existed = _junos_has(r, fb)
+            term = f"t{seq}"
+            tb = f"{fb} term {term}"
+            lines, undo = [], []
+            if _junos_has(r, tb):
+                notes.append(f"term {term} is there already: it is extended")
+            frm = ([f"{tb} from protocol {proto}"] if proto != "ip" else []) + \
+                ([f"{tb} from source-address {src}"] if src != "any" else []) + \
+                ([f"{tb} from destination-address {dst}"] if dst != "any" else []) + \
+                ([f"{tb} from destination-port {port}"] if port else [])
+            lines += frm + [f"{tb} then {'discard' if action == 'deny' else 'accept'}"]
+            if _junos_has(r, f"{fb} term rest") and not _junos_has(r, tb):
+                lines.append(f"insert firewall family inet filter {name} term {term} before term rest")
+            elif rest and not _junos_has(r, f"{fb} term rest"):
+                lines.append(f"{fb} term rest then accept")
+            if existed and not _junos_has(r, tb):
+                undo.append(f"delete firewall family inet filter {name} term {term}")
+            if i is not None:
+                phys, unit = _junos_unit(i.name)
+                ag = f"set interfaces {phys} unit {unit} family inet filter {'input' if where == 'in' else 'output'}"
+                lines.append(f"{ag} {name}")
+                if not _junos_has(r, f"{ag} {name}"):
+                    undo.insert(0, f"delete interfaces {phys} unit {unit} family inet filter "
+                                   f"{'input' if where == 'in' else 'output'}")
+            if not existed:
+                undo.append(f"delete firewall family inet filter {name}")
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
+
+
+_RENDER = {"bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla, "ospf": _ospf, "hsrp": _hsrp,
+           "static": _static, "acl": _acl}
 
 
 def render(template_id: str, params: dict, routers: list[Router], wires: list[Wire]) -> Result:
@@ -586,8 +925,9 @@ def render(template_id: str, params: dict, routers: list[Router], wires: list[Wi
         return res
     t = TEMPLATES[template_id]
     bad = [r.label for r in sel if r.vendor not in t.vendors]
-    if bad and template_id != "dmvpn":
-        res.errors.append(f"{t.title} is not available for {', '.join(bad)}")
+    if bad:
+        res.errors.append(f"{t.title} is Cisco only: untick {', '.join(bad)}" if t.vendors == (CISCO,)
+                          else f"{t.title} is not available for {', '.join(bad)}")
         return res
     _RENDER[template_id](params, sel, wires, res)
     return res

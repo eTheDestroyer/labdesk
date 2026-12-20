@@ -242,7 +242,7 @@ def test_every_template_has_fields_and_renders_something(tid):
     t = T.TEMPLATES[tid]
     assert t.fields and t.title
     keys = ["r5", "r6"] if tid in ("vrrp",) else ["r1", "r2"]
-    params = {"routers": keys, "widen": True}
+    params = {"routers": keys, "widen": True, "dest": "192.0.2.0/24"}
     params.update({f.id: f.default for f in t.fields if f.default is not None and f.id not in params})
     res = render(tid, params, routers, wires)
     assert res.ok, res.errors
@@ -313,3 +313,176 @@ def test_remove_keeps_what_was_there_before():
     res = render("dmvpn", {"routers": ["r1", "r2"], "net": "172.16.200.0/24"}, routers, wires)
     assert plan(res, "r1").undo == ["no interface Tunnel100", "router eigrp 100", " no network 172.16.200.0 0.0.0.255"]
     assert plan(res, "r2").undo == ["no interface Tunnel100", "no router eigrp 100"]
+
+
+# --------------------------------------------------------------------------------------------- OSPF
+
+def test_ospf_new_process_cisco_and_junos():
+    routers, wires = lab()
+    res = render("ospf", {"routers": ["r1", "r2", "r3"], "pid": 1, "area": 0}, routers, wires)
+    assert res.ok, res.errors
+    p1 = plan(res, "r1")
+    assert p1.lines[:2] == ["router ospf 1", " router-id 1.1.1.1"]
+    assert " network 10.0.12.1 0.0.0.0 area 0" in p1.lines and " network 10.0.13.1 0.0.0.0 area 0" in p1.lines
+    assert " network 1.1.1.1 0.0.0.0 area 0" in p1.lines
+    assert p1.lines.count(" ip ospf network point-to-point") == 2
+    assert p1.undo[0] == "no router ospf 1"
+    assert "interface GigabitEthernet0/0" in p1.undo and " no ip ospf network point-to-point" in p1.undo
+    res = render("ospf", {"routers": ["r5", "r6"], "area": 1, "p2p": False}, routers, wires)
+    p6 = plan(res, "r6")
+    assert "set protocols ospf area 0.0.0.1 interface ge-0/0/0.0" in p6.lines
+    assert "set protocols ospf area 0.0.0.1 interface lo0.0 passive" in p6.lines
+    assert "set routing-options router-id 6.6.6.6" in p6.lines
+    assert p6.undo == ["delete protocols ospf area 0.0.0.1 interface ge-0/0/0.0",
+                       "delete protocols ospf area 0.0.0.1 interface lo0.0"]
+
+
+def test_ospf_existing_process_and_other_process():
+    routers, wires = lab()
+    r1 = routers[0]
+    r1.config = ("interface GigabitEthernet0/0\n ip ospf network point-to-point\n!\n"
+                 "router ospf 1\n network 1.1.1.1 0.0.0.0 area 0\n!\n")
+    res = render("ospf", {"routers": ["r1", "r2"], "pid": 1, "area": 0}, routers, wires)
+    p1 = plan(res, "r1")
+    assert " router-id 1.1.1.1" not in p1.lines
+    assert p1.undo == ["router ospf 1", " no network 10.0.12.1 0.0.0.0 area 0"]
+    res = render("ospf", {"routers": ["r1", "r2"], "pid": 7, "area": 0}, routers, wires)
+    assert any("already runs OSPF process 1" in w for w in res.warnings)
+    assert render("ospf", {"routers": ["r1"], "links": False, "lo": False}, routers, wires).errors
+
+
+# --------------------------------------------------------------------------------------------- HSRP
+
+def test_hsrp_cisco_only_and_versions():
+    routers, wires = lab()
+    assert "Cisco only" in render("hsrp", {"routers": ["r5", "r6"]}, routers, wires).errors[0]
+    for r in routers[:2]:
+        for i in r.ifaces:
+            if not i.loopback:
+                i.plen = 29
+    res = render("hsrp", {"routers": ["r2", "r1"], "group": 300, "version": "2",
+                          "wire": "R1 Gi0/0 - R2 Gi0/0"}, routers, wires)
+    assert res.ok, res.errors
+    p2, p1 = plan(res, "r2"), plan(res, "r1")
+    assert p2.lines == ["interface GigabitEthernet0/0", " standby version 2", " standby 300 ip 10.0.12.3",
+                        " standby 300 priority 110", " standby 300 preempt"]
+    assert " standby 300 priority 100" in p1.lines and "standby" in p1.notes[0]
+    assert p1.undo == ["interface GigabitEthernet0/0", " no standby 300"]
+    bad = render("hsrp", {"routers": ["r2", "r1"], "group": 300, "version": "1"}, routers, wires)
+    assert "version 1" in bad.errors[0]
+
+
+# ------------------------------------------------------------------------------------------- Static
+
+def test_static_toward_router_and_auto():
+    routers, wires = lab()
+    res = render("static", {"routers": ["r1", "r2", "r3"], "dest": "0.0.0.0/0", "via": "r1"}, routers, wires)
+    assert res.ok, res.errors
+    assert {p.key for p in res.plans} == {"r2", "r3"}
+    assert plan(res, "r2").lines == ["ip route 0.0.0.0 0.0.0.0 10.0.12.1"]
+    assert plan(res, "r3").undo == ["no ip route 0.0.0.0 0.0.0.0 10.0.13.1"]
+    assert any("R1 is the next hop router" in w for w in res.warnings)
+    res = render("static", {"routers": ["r5", "r6"], "dest": "192.0.2.0/24", "ad": 200}, routers, wires)
+    assert plan(res, "r5").lines == ["ip route 192.0.2.0 255.255.255.0 10.0.56.2 200"]
+    assert plan(res, "r6").lines == ["set routing-options static route 192.0.2.0/24 next-hop 10.0.56.1",
+                                     "set routing-options static route 192.0.2.0/24 preference 200"]
+    assert plan(res, "r6").undo == ["delete routing-options static route 192.0.2.0/24"]
+
+
+def test_static_checks():
+    routers, wires = lab()
+    r = render("static", {"routers": ["r1", "r2", "r3"], "dest": "192.0.2.0/24"}, routers, wires)
+    assert any("R1: several cables" in e for e in r.errors)
+    r = render("static", {"routers": ["r2"], "dest": "10.0.12.0/30", "nh": "10.0.12.1"}, routers, wires)
+    assert not r.plans and "is on 10.0.12.0/30 itself" in r.warnings[0]
+    r = render("static", {"routers": ["r2"], "dest": "192.0.2.0/24", "nh": "9.9.9.9", "track": 11}, routers, wires)
+    assert r.ok and any("recursive" in w for w in r.warnings) and any("track 11" in w for w in r.warnings)
+    assert plan(r, "r2").lines == ["ip route 192.0.2.0 255.255.255.0 9.9.9.9 track 11"]
+    assert render("static", {"routers": ["r2"], "dest": "192.0.2.1/24"}, routers, wires).errors
+    assert "not both" in render("static", {"routers": ["r1", "r2"], "dest": "192.0.2.0/24", "nh": "10.0.12.1",
+                                           "via": "r1"}, routers, wires).errors[0]
+    routers[1].config = "ip route 192.0.2.0 255.255.255.0 10.0.12.1\n"
+    r = render("static", {"routers": ["r2"], "dest": "192.0.2.0/24", "nh": "10.0.12.1"}, routers, wires)
+    assert plan(r, "r2").undo == []                                 # it was there: Remove leaves it
+
+
+# ---------------------------------------------------------------------------------------------- ACL
+
+def test_acl_define_and_apply_cisco():
+    routers, wires = lab()
+    res = render("acl", {"routers": ["r1", "r2"], "name": "NO-PING", "proto": "icmp", "dst": "2.2.2.2",
+                         "where": "in"}, routers, wires)
+    assert res.ok, res.errors
+    p2 = plan(res, "r2")
+    assert p2.lines == ["ip access-list extended NO-PING", " 10 deny icmp any host 2.2.2.2",
+                        " 10000 permit ip any any", "interface GigabitEthernet0/0", " ip access-group NO-PING in"]
+    assert p2.undo == ["interface GigabitEthernet0/0", " no ip access-group NO-PING in",
+                       "no ip access-list extended NO-PING"]
+
+
+def test_acl_existing_list_and_checks():
+    routers, wires = lab()
+    routers[1].config = "ip access-list extended WEB\n permit ip any any\n!\n"
+    res = render("acl", {"routers": ["r2"], "name": "WEB", "action": "deny", "proto": "tcp",
+                         "src": "10.0.0.0/8", "port": 80, "seq": 5}, routers, wires)
+    p2 = plan(res, "r2")
+    assert p2.lines == ["ip access-list extended WEB", " 5 deny tcp 10.0.0.0 0.255.255.255 any eq 80"]
+    assert p2.undo == ["ip access-list extended WEB", " no deny tcp 10.0.0.0 0.255.255.255 any eq 80"]
+    assert "Name" in render("acl", {"routers": ["r2"], "name": "1bad name"}, routers, wires).errors[0]
+    assert "needs TCP or UDP" in render("acl", {"routers": ["r2"], "proto": "icmp", "port": 22},
+                                        routers, wires).errors[0]
+    r = render("acl", {"routers": ["r1", "r2"], "where": "out", "rest": False}, routers, wires)
+    assert any("stops" in w for w in r.warnings)
+
+
+def test_acl_junos_filter():
+    routers, wires = lab()
+    res = render("acl", {"routers": ["r5", "r6"], "name": "LD-ACL", "proto": "udp", "port": 53, "action": "permit",
+                         "where": "in"}, routers, wires)
+    p6 = plan(res, "r6")
+    assert p6.lines == ["set firewall family inet filter LD-ACL term t10 from protocol udp",
+                        "set firewall family inet filter LD-ACL term t10 from destination-port 53",
+                        "set firewall family inet filter LD-ACL term t10 then accept",
+                        "set firewall family inet filter LD-ACL term rest then accept",
+                        "set interfaces ge-0/0/0 unit 0 family inet filter input LD-ACL"]
+    assert p6.undo == ["delete interfaces ge-0/0/0 unit 0 family inet filter input",
+                       "delete firewall family inet filter LD-ACL"]
+    routers[4].config = "set firewall family inet filter LD-ACL term rest then accept\n"
+    p6 = plan(render("acl", {"routers": ["r6"], "name": "LD-ACL"}, routers, wires), "r6")
+    assert p6.lines[-1] == "insert firewall family inet filter LD-ACL term t10 before term rest"
+    assert p6.undo == ["delete firewall family inet filter LD-ACL term t10"]
+    from labdesk_app.junos_config import check_line
+    assert all(check_line(x) == x for x in p6.lines)
+
+
+def test_dialog_new_tabs_router_picker_and_none():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui.template_dialog import TemplateDialog
+    app = QApplication.instance() or QApplication([])
+    routers, wires = lab()
+    dlg = TemplateDialog(routers, wires, start="static")
+    assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == \
+        ["BGP", "OSPF", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
+    for i in range(dlg.rlist.count()):
+        if dlg.rlist.item(i).data(Qt.UserRole) in ("r1", "r2", "r3"):
+            dlg.rlist.item(i).setCheckState(Qt.Checked)
+    via = dlg.widgets["via"]
+    assert [via.itemText(i) for i in range(via.count())] == ["(none)", "R1", "R2", "R3"]
+    via.setCurrentIndex(1)
+    dlg.widgets["dest"].setText("0.0.0.0/0")
+    dlg._render()
+    assert dlg.result_.ok and dlg.preview.count() == 2
+    dlg.tabs.setCurrentIndex(dlg.tab_ids.index("acl"))
+    w = dlg.widgets["wire"]
+    assert w.itemText(0) == "(none)" and w.count() == 3
+    dlg.deleteLater()
+    app.processEvents()
+
+
+def test_acl_defaults_when_not_given():
+    routers, wires = lab()
+    p2 = plan(render("acl", {"routers": ["r2"], "proto": "bogus"}, routers, wires), "r2")
+    assert p2.lines[1] == " 10 deny icmp any any"

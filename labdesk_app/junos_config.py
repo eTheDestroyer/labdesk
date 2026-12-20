@@ -1,7 +1,7 @@
 """Write configuration to a vJunos: the user's own action (the template dialog asks first).
 
-Kept OUT of ``labdesk_app.probe`` on purpose: the probe stays read-only.  Only ``set``/``delete`` lines are
-accepted (no ``load``, ``run``, ``request``, ``file``, no shell, one line = one statement).  The session:
+Kept OUT of ``labdesk_app.probe`` on purpose: the probe stays read-only.  Only ``set``/``delete``/``insert`` lines
+are accepted (no ``load``, ``run``, ``request``, ``file``, no shell, one line = one statement).  The session:
 
     configure exclusive          (refused if someone else holds the configuration)
     <the lines>                  (any 'error' / 'syntax error' / 'missing argument' stops here)
@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import config
 
-_LINE = re.compile(r"^(set|delete) [A-Za-z0-9][\w\-./:,\" ]*$")
+_LINE = re.compile(r"^(set|delete|insert) [A-Za-z0-9][\w\-./:,\" ]*$")
 _BAD = re.compile(r"(;|\||`|\$\(|\brun\b|\brequest\b|\bload\b|\bfile\b|\bstart\s+shell\b)")
 _ERR = re.compile(r"^\s*(error:|syntax error|missing argument|invalid (?:value|ip)|unknown command|"
                   r"configuration check-out failed|commit failed)", re.I | re.M)
@@ -32,7 +32,7 @@ PROMPT_OP = re.compile(r"\n\S+@\S+> ?$")
 def check_line(line: str) -> str:
     s = " ".join(line.split())
     if not _LINE.match(s) or _BAD.search(s):
-        raise ValueError(f"not a plain set/delete line: {line!r}")
+        raise ValueError(f"not a plain set/delete/insert line: {line!r}")
     return s
 
 

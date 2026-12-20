@@ -2203,6 +2203,9 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted or not dlg.choice:
             return
         plans = [p for p in dlg.plans_out if p[3]]
+        if not plans:
+            self.notify("Nothing to change: every line is on the routers already", "info")
+            return
         verb = "Apply" if dlg.choice == "apply" else "Remove"
         who = ", ".join(p[1] for p in plans)
         busy = [p[1] for p in plans if p[0] in opened]

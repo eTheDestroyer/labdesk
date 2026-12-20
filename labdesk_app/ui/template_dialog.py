@@ -178,17 +178,24 @@ class TemplateDialog(LabDeskDialog):
     def _refresh_choices(self, saved: dict | None = None) -> None:
         saved = saved or {}
         self._building = True
-        hub = self.widgets.get("hub")
-        if isinstance(hub, QComboBox):
-            cur = hub.currentData() or saved.get("hub")
-            hub.clear()
+        fields = {f.id: f for f in CT.TEMPLATES[self.tid].fields}
+        for fid, f in fields.items():
+            box = self.widgets.get(fid)
+            if f.kind != "router" or not isinstance(box, QComboBox):
+                continue
+            cur = box.currentData() or saved.get(fid)
+            box.clear()
+            if f.optional:
+                box.addItem("(none)", "")
             for k in self.order:
-                hub.addItem(self.by[k].label, k)
-            hub.setCurrentIndex(max(0, hub.findData(cur)))
+                box.addItem(self.by[k].label, k)
+            box.setCurrentIndex(max(0, box.findData(cur)))
         wire = self.widgets.get("wire")
         if isinstance(wire, QComboBox):
             cur = wire.currentData() or saved.get("wire")
             wire.clear()
+            if fields["wire"].optional:
+                wire.addItem("(none)", "")
             for wid in CT.wire_choices(self.routers, self.wires, self.order):
                 wire.addItem(wid, wid)
             wire.setCurrentIndex(max(0, wire.findData(cur)))
