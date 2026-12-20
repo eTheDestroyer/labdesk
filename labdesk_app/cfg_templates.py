@@ -161,6 +161,40 @@ def proprietary_in(lines) -> list[tuple[str, str]]:
     return found
 
 
+# Junos-only features / Junos syntax typed for a Cisco router.  keyword -> (name, the IOS equivalent)
+JUNOS_ONLY: dict[str, tuple[str, str]] = {
+    "virtual-chassis": ("Virtual Chassis (VCCP, Juniper proprietary)",
+                        "nothing on an IOS router (StackWise on Catalyst switches)"),
+    "rpm": ("RPM probes", "IP SLA (the SLA tab)"),
+    "routing-instances": ("routing instances", "VRFs (vrf definition)"),
+    "firewall": ("firewall filters", "ACLs (the ACL tab)"),
+    "policy-options": ("policy statements", "route-maps and prefix-lists"),
+}
+_JUNOS_SYNTAX = re.compile(r"^(set|delete|insert|edit|activate|deactivate|annotate|commit|rollback)\b|"
+                           r"^\s*[a-z][\w-]*(\s+[\w./-]+)*\s*\{\s*$")
+
+
+def junos_in(lines) -> list[tuple[str, str]]:
+    """Junos configuration in ``lines`` meant for a Cisco router: [(what, the IOS equivalent)].  Only
+    unindented set/delete/... lines and 'name {' blocks count: an indented ' set ...' is IOS route-map syntax."""
+    found: list[tuple[str, str]] = []
+    for line in lines:
+        bare = re.sub(r'"[^"]*"', "", line.rstrip())
+        if not _JUNOS_SYNTAX.match(bare):
+            continue
+        toks = set(re.findall(r"[a-z0-9-]+", bare.lower()))
+        hits = [JUNOS_ONLY[k] for k in JUNOS_ONLY if k in toks] or \
+            [("Junos configuration (set / delete / { } lines)", "the IOS commands")]
+        for h in hits:
+            if h not in found:
+                found.append(h)
+    return found
+
+
+def junos_text(found: list[tuple[str, str]], who: str = "Cisco") -> str:
+    return "; ".join(f"{n}: Junos only, {who} uses {alt}" for n, alt in found)
+
+
 def proprietary_text(found: list[tuple[str, str]], who: str = "Juniper") -> str:
     return "; ".join(f"{n} is Cisco proprietary: {who} can't run it (use {alt})" for n, alt in found)
 
