@@ -5,6 +5,7 @@ Link keys:  "cml:<link-id>"  for CML links,  "kvm:<index>"    for host-VM links.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from . import cloud, config, kvm, launchers, validate
+from . import cloud, config, kvm, launchers, passthrough, validate
 from .catalog import BY_KEY, NON_COUNTING_DEFS, DeviceType, default_config, next_label, type_for_cml_node
 from .cml_api import (ACTIVE_STATES, CMLClient, CMLError, NodeLockedError, Snapshot, node_needs_wipe_for_new_link,
                       plug_in_live,
@@ -140,6 +141,7 @@ class LabController:
         self.first_login_backfill = True        # write first-login defaults to device-creds (default_logins)
         self._first_login_seen: set[tuple] = set()
         self._kvm_ip_cache: dict[str, str] = {}   # host-KVM mgmt IPs found by virsh (live collector target)
+        self._pt_shared: tuple[float, frozenset[str]] | None = None   # (when, nets another running VM uses)
         self.first_login_seeded: list[str] = []  # labels seeded since the UI last asked (pop_first_login_seeded)
         self.ports_plugged: list[str] = []       # "R4 Gi0/0" started by _plug_ports since the UI last asked
         self._plug_tried: dict[str, float] = {}  # iface id -> monotonic time of the last start attempt
@@ -330,28 +332,35 @@ class LabController:
         nodes_by_id = {n["id"]: n for n in snap.nodes}
         self._last_nodes = nodes_by_id
         if_by_id = {i["id"]: i for i in snap.interfaces}
+        lab_state = self.state.lab(lab_id)
+        # a host VM cabled to one CML node through a private connector: one direct cable on the canvas
+        found = passthrough.find(snap.nodes, snap.links, snap.interfaces, lab_state["kvm_links"],
+                                 snap.lab.get("state", ""), self._shared_nets(lab_state, full))
+        p_nodes, p_links, kvm_links = passthrough.apply(found, snap.nodes, snap.links, lab_state["kvm_links"])
+        tsnap = dataclasses.replace(snap, nodes=p_nodes, links=p_links) if found else snap
         views: list[NodeView] = []
-        for n in snap.nodes:
+        for n in p_nodes:
             views.append(NodeView(f"cml:{n['id']}", n.get("label", "?"), type_for_cml_node(n),
                                   n.get("state", "unknown"), float(n.get("x", 0)), float(n.get("y", 0)), n))
         links: list[LinkView] = []
-        for l in snap.links:
+        for l in p_links:
             ia, ib = if_by_id.get(l.get("interface_a"), {}), if_by_id.get(l.get("interface_b"), {})
             na = l.get("node_a") or ia.get("node")
             nb = l.get("node_b") or ib.get("node")
             links.append(LinkView(f"cml:{l['id']}", f"cml:{na}", f"cml:{nb}",
                                   short_ifname(ia.get("label", "")), short_ifname(ib.get("label", "")),
                                   l.get("state", "")))
-        lab_state = self.state.lab(lab_id)
         kvm_states = {}
         for name, meta in lab_state["kvm"].items():
             dtype = BY_KEY.get(meta.get("kind"), BY_KEY["vjunos"])
             kvm_states[name] = kvm.domstate(name)
             views.append(NodeView(f"kvm:{name}", name, dtype, kvm_states[name],
                                   float(meta.get("x", 0)), float(meta.get("y", 0)), {"kind": meta.get("kind")}))
-        for i, kl in enumerate(lab_state["kvm_links"]):
-            links.append(LinkView(f"kvm:{i}", kl["a"], kl["b"], kl.get("label_a", ""), kl.get("label_b", ""),
-                                  "up", dashed=True))
+        for i, kl in enumerate(kvm_links):
+            direct = bool(kl.get("passthrough"))
+            links.append(LinkView(f"kvm:{i}", kl["a"], kl["b"], kl.get("label_a", ""),
+                                  short_ifname(kl.get("label_b", "")) if direct else kl.get("label_b", ""),
+                                  "up", dashed=not direct))
         title = snap.lab.get("lab_title", self.lab_title)
         self.lab_title = title
         mine = sum(1 for n in snap.nodes if n.get("node_definition") not in NON_COUNTING_DEFS
@@ -361,11 +370,33 @@ class LabController:
         if full and self.first_login_backfill:
             self.backfill_first_logins(views)
         if self.telemetry is not None:
-            self._attach_telemetry(view, snap, lab_state, kvm_states, full)
+            self._attach_telemetry(view, tsnap, lab_state, kvm_states, full, kvm_links)
         return view
 
+    def _shared_nets(self, lab_state: dict, full: bool) -> frozenset[str]:
+        """This lab's private VM networks that another running LabDesk VM (another lab's) also uses - such a
+        network is no private wire.  Worked out on full snapshots, at most once a minute; on a virsh error
+        every network counts as shared (the connector stays drawn)."""
+        now = time.monotonic()
+        if self._pt_shared is not None and (not full or now - self._pt_shared[0] < 60):
+            return self._pt_shared[1]
+        nets = {kl.get("net") for kl in lab_state["kvm_links"]} - {None} - passthrough.SHARED_NETS
+        own = set(lab_state["kvm"])
+        labs = self.state.data.get("labs") or {}
+        all_vms = {vm for lab in labs.values() if isinstance(lab, dict) for vm in (lab.get("kvm") or {})}
+        shared = set()
+        for net in nets:
+            try:
+                others = (kvm.network_users(net) - own) & all_vms
+                if any(kvm.domstate(vm) == "running" for vm in others):
+                    shared.add(net)
+            except Exception:  # noqa: BLE001 - virsh trouble: do not claim a private wire
+                shared.add(net)
+        self._pt_shared = (now, frozenset(shared))
+        return self._pt_shared[1]
+
     def _attach_telemetry(self, view: LabView, snap: Snapshot, lab_state: dict, kvm_states: dict,
-                          full: bool) -> None:
+                          full: bool, kvm_links: list[dict] | None = None) -> None:
         from .telemetry import topology_from_snapshot
         kvm_mgmt = {}
         for name in lab_state["kvm"]:
@@ -380,7 +411,8 @@ class LabController:
         self.telemetry.kvm_mgmt = kvm_mgmt
         self.telemetry.probe_while_open = set(lab_state.get("probe_while_open") or [])
         topo, consoles = topology_from_snapshot(snap.lab, snap.nodes, snap.links, snap.interfaces,
-                                                lab_state["kvm"], lab_state["kvm_links"], kvm_states, kvm_mgmt)
+                                                lab_state["kvm"], lab_state["kvm_links"] if kvm_links is None
+                                                else kvm_links, kvm_states, kvm_mgmt)
         for nk, n in topo.nodes.items():           # console keys not in the node payload: fetch once
             if nk.startswith("cml:") and nk not in consoles and n.booted and n.collected \
                     and not self.telemetry.console_uuid.get(nk):
