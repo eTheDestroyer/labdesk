@@ -1004,6 +1004,40 @@ class LabController:
             return rebuilt, f"live state of {node['label']} {EC.short_ifname(first)} (show interfaces trunk/status)"
         return lines, f"day-0 config of {node['label']} {EC.short_ifname(first)}" if lines else "nothing (access VLAN 1)"
 
+    # ------------------------------------------------------------------ configuration templates
+    def template_inputs(self, view) -> tuple[list, list, set]:
+        """(routers, wires, keys whose console is open) for the template dialog, from the last LabView and the
+        probe's facts (read under the engine lock)."""
+        from . import cfg_templates as CT
+        tele = self.telemetry
+        if tele is None:
+            return [], [], set()
+        with tele._lock:
+            facts = dict(tele.facts)
+            opened = {k for k, u in tele.console_uuid.items() if u and u in tele.console_open}
+        routers, wires = CT.collect(view, facts)
+        return routers, wires, opened
+
+    def apply_template_plans(self, plans: list, comment: str = "LabDesk template") -> list[tuple[bool, str]]:
+        """Type / commit each plan (key, label, vendor, lines) on its router - the user's action (the dialog asked
+        first).  Cisco: console 'configure terminal' + write memory; Juniper: one SSH commit (set/delete lines,
+        commit check, rolled back on any error).  One router failing does not stop the others."""
+        out: list[tuple[bool, str]] = []
+        if self.telemetry is None:
+            return [(False, "telemetry is off: nothing applied")]
+        for key, label, vendor, lines in plans:
+            if not lines:
+                continue
+            try:
+                if vendor == "juniper":
+                    r = self.telemetry.configure_junos(key, lines, comment=comment)
+                else:
+                    r = self.telemetry.configure(key, lines, save=True, enable_secret=cloud.LAB_ENABLE_SECRET)
+                out.append((r.ok, f"{label}: {r.text}"))
+            except Exception as e:  # noqa: BLE001
+                out.append((False, f"{label}: {type(e).__name__}: {e}"))
+        return out
+
     def bundle_plan(self, link_keys: list[str], protocol: str = "lacp") -> "object":
         """'Bundle into EtherChannel…': a BundlePlan (etherchannel.py) for 2+ parallel cables between two IOS
         switches (read-only, no side effects).  Defaults: LACP active/active, the next free Port-channel number

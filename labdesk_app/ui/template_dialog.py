@@ -1,0 +1,288 @@
+"""Configuration templates dialog: | BGP | VRRP | DMVPN | SLA |, tick routers, fill the fields, read (and edit)
+the config of each router, then Apply or Remove.  Nothing is sent from here: the dialog returns the choice and
+the final lines; the main window confirms and applies in the background."""
+from __future__ import annotations
+
+import json
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QSplitter,
+                               QTabBar, QTabWidget, QVBoxLayout, QWidget)
+
+from .. import cfg_templates as CT
+from .dialogs import LabDeskDialog
+
+SETTINGS_KEY = "templates/last"
+
+
+class TemplateDialog(LabDeskDialog):
+    def __init__(self, routers: list, wires: list, parent=None, *, settings=None, lab_id: str = "",
+                 opened: set | None = None, start: str = "bgp"):
+        super().__init__("Configuration templates", parent,
+                         header=("document-edit", "Configuration templates",
+                                 "Pick a protocol, tick the routers, fill the fields. Read the config of each "
+                                 "router below (you can edit it), then Apply."))
+        self.routers, self.wires, self.opened = routers, wires, opened or set()
+        self.by = {r.key: r for r in routers}
+        self.settings, self.lab_id = settings, lab_id
+        self.result_ = CT.Result()
+        self.choice: str | None = None
+        self._edited: dict[str, str] = {}
+        self._building = False
+        self._saved = self._load()
+        self.resize(980, 680)
+
+        self.tabs = QTabBar()
+        self.tab_ids = list(CT.TEMPLATES)
+        for tid in self.tab_ids:
+            self.tabs.addTab(CT.TEMPLATES[tid].title)
+        self.body.addWidget(self.tabs)
+
+        split = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        g = QGroupBox("Routers (tick order = master / hub first)")
+        gl = QVBoxLayout(g)
+        self.rlist = QListWidget()
+        for r in routers:
+            it = QListWidgetItem(f"{r.label}  ·  {'Cisco' if r.vendor == CT.CISCO else 'Juniper'}"
+                                 + ("" if r.ifaces else "  (not read yet)"))
+            it.setData(Qt.UserRole, r.key)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Unchecked)
+            self.rlist.addItem(it)
+        self.rlist.itemChanged.connect(self._ticked)
+        gl.addWidget(self.rlist)
+        lv.addWidget(g, 1)
+        self.blurb = QLabel()
+        self.blurb.setWordWrap(True)
+        self.blurb.setObjectName("muted")
+        lv.addWidget(self.blurb)
+        self.form_box = QGroupBox("Parameters")
+        self.form = QFormLayout(self.form_box)
+        lv.addWidget(self.form_box)
+        split.addWidget(left)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.preview = QTabWidget()
+        rv.addWidget(self.preview, 1)
+        self.show_undo = QCheckBox("Show the remove lines (what 'Remove' types)")
+        self.show_undo.toggled.connect(self._render)
+        rv.addWidget(self.show_undo)
+        self.msgs = QLabel()
+        self.msgs.setWordWrap(True)
+        self.msgs.setTextFormat(Qt.RichText)
+        rv.addWidget(self.msgs)
+        split.addWidget(right)
+        split.setSizes([360, 620])
+        self.body.addWidget(split, 1)
+
+        self.cancel_button("Close")
+        self.b_remove = self.add_button("Remove…", QDialogButtonBox.ActionRole, "destructive")
+        self.b_apply = self.add_button("Apply…", QDialogButtonBox.ActionRole, "primary", default=True)
+        self.b_apply.clicked.connect(lambda: self._done("apply"))
+        self.b_remove.clicked.connect(lambda: self._done("remove"))
+
+        self.order: list[str] = []
+        self.widgets: dict[str, QWidget] = {}
+        self._timer = QTimer(self, singleShot=True, interval=150, timeout=self._render)
+        self.tabs.currentChanged.connect(self._tab)
+        self.tabs.setCurrentIndex(self.tab_ids.index(start) if start in self.tab_ids else 0)
+        self._tab(self.tabs.currentIndex())
+
+    # ------------------------------------------------------------------ state
+    @property
+    def tid(self) -> str:
+        return self.tab_ids[self.tabs.currentIndex()]
+
+    def _load(self) -> dict:
+        if self.settings is None:
+            return {}
+        try:
+            d = json.loads(self.settings.value(SETTINGS_KEY, "{}") or "{}")
+            return d.get(self.lab_id, {}) if isinstance(d, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _save(self) -> None:
+        if self.settings is None:
+            return
+        try:
+            d = json.loads(self.settings.value(SETTINGS_KEY, "{}") or "{}")
+            d = d if isinstance(d, dict) else {}
+        except (TypeError, ValueError):
+            d = {}
+        d.setdefault(self.lab_id, {})[self.tid] = self.params()
+        self.settings.setValue(SETTINGS_KEY, json.dumps(d))
+
+    def params(self) -> dict:
+        p: dict = {"routers": list(self.order)}
+        for fid, w in self.widgets.items():
+            if isinstance(w, QCheckBox):
+                p[fid] = w.isChecked()
+            elif isinstance(w, QComboBox):
+                p[fid] = w.currentData()
+            else:
+                p[fid] = w.text().strip()
+        return p
+
+    # ------------------------------------------------------------------ building
+    def _tab(self, _i: int) -> None:
+        t = CT.TEMPLATES[self.tid]
+        saved = self._saved.get(self.tid, {})
+        self._building = True
+        self.blurb.setText(t.blurb)
+        while self.form.rowCount():
+            self.form.removeRow(0)
+        self.widgets = {}
+        for f in t.fields:
+            val = saved.get(f.id, f.default)
+            if f.kind == "bool":
+                w = QCheckBox()
+                w.setChecked(bool(val))
+                w.toggled.connect(self._changed)
+            elif f.kind in ("choice", "router", "wire"):
+                w = QComboBox()
+                for v, txt in f.choices:
+                    w.addItem(txt, v)
+                if f.kind == "choice":
+                    i = w.findData(val)
+                    w.setCurrentIndex(max(0, i))
+                w.currentIndexChanged.connect(self._changed)
+            else:
+                w = QLineEdit("" if val is None else str(val))
+                w.setPlaceholderText("auto" if f.default is None or f.default == "" else "")
+                w.textChanged.connect(self._changed)
+            if f.help:
+                w.setToolTip(f.help)
+            self.widgets[f.id] = w
+            self.form.addRow(f.label, w)
+        want = [k for k in saved.get("routers", self.order) if k in self.by]
+        for i in range(self.rlist.count()):
+            it = self.rlist.item(i)
+            k = it.data(Qt.UserRole)
+            ok = self.by[k].vendor in t.vendors
+            it.setFlags((it.flags() | Qt.ItemIsEnabled) if ok else (it.flags() & ~Qt.ItemIsEnabled))
+            it.setCheckState(Qt.Checked if ok and k in want else Qt.Unchecked)
+        self.order = [k for k in want if self.by[k].vendor in t.vendors]
+        self._building = False
+        self._refresh_choices(saved)
+        self._edited.clear()
+        self._render()
+
+    def _refresh_choices(self, saved: dict | None = None) -> None:
+        saved = saved or {}
+        self._building = True
+        hub = self.widgets.get("hub")
+        if isinstance(hub, QComboBox):
+            cur = hub.currentData() or saved.get("hub")
+            hub.clear()
+            for k in self.order:
+                hub.addItem(self.by[k].label, k)
+            hub.setCurrentIndex(max(0, hub.findData(cur)))
+        wire = self.widgets.get("wire")
+        if isinstance(wire, QComboBox):
+            cur = wire.currentData() or saved.get("wire")
+            wire.clear()
+            for wid in CT.wire_choices(self.routers, self.wires, self.order):
+                wire.addItem(wid, wid)
+            wire.setCurrentIndex(max(0, wire.findData(cur)))
+        self._building = False
+
+    def _ticked(self, it: QListWidgetItem) -> None:
+        if self._building:
+            return
+        k = it.data(Qt.UserRole)
+        if it.checkState() == Qt.Checked and k not in self.order:
+            self.order.append(k)
+        elif it.checkState() != Qt.Checked and k in self.order:
+            self.order.remove(k)
+        self._refresh_choices()
+        self._changed()
+
+    def _changed(self, *_a) -> None:
+        if not self._building:
+            self._edited.clear()                # new parameters: the generated text wins again
+            self._skip_stash = True
+            self._timer.start()
+
+    def _render(self, *_a) -> None:
+        self._stash_edits()
+        self.result_ = CT.render(self.tid, self.params(), self.routers, self.wires)
+        undo = self.show_undo.isChecked()
+        cur = self.preview.currentIndex()
+        self.preview.clear()
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.Monospace)
+        for p in self.result_.plans:
+            ed = QPlainTextEdit()
+            ed.setFont(mono)
+            ed.setProperty("plan_key", p.key)
+            ed.setPlainText(self._edited.get(p.key) if (not undo and p.key in self._edited)
+                            else "\n".join(p.undo if undo else p.lines))
+            ed.setReadOnly(undo)
+            title = p.label + (" (console open)" if p.key in self.opened else "")
+            self.preview.addTab(ed, title)
+            if p.notes:
+                ed.setToolTip("\n".join(p.notes))
+        if 0 <= cur < self.preview.count():
+            self.preview.setCurrentIndex(cur)
+        html = []
+        for e in self.result_.errors:
+            html.append(f"<div style='color:#d9534f'>✖ {_esc(e)}</div>")
+        for w in self.result_.warnings:
+            html.append(f"<div style='color:#c88a00'>⚠ {_esc(w)}</div>")
+        for p in self.result_.plans:
+            if p.notes:
+                html.append(f"<div>• <b>{_esc(p.label)}</b>: {_esc('; '.join(p.notes))}</div>")
+        self.msgs.setText("".join(html))
+        self.b_apply.setEnabled(self.result_.ok)
+        self.b_remove.setEnabled(self.result_.ok)
+
+    def _stash_edits(self) -> None:
+        if getattr(self, "_skip_stash", False):
+            self._skip_stash = False
+            return
+        gen = {p.key: "\n".join(p.lines) for p in self.result_.plans}
+        for i in range(self.preview.count()):
+            ed = self.preview.widget(i)
+            k = ed.property("plan_key")
+            if ed.isReadOnly():
+                continue
+            if k in gen and ed.toPlainText() != gen[k]:
+                self._edited[k] = ed.toPlainText()
+
+    # ------------------------------------------------------------------ result
+    def final_plans(self, which: str) -> list[tuple[str, str, str, list[str]]]:
+        """[(key, label, vendor, lines)] - for 'apply' the (possibly edited) preview, for 'remove' the undo."""
+        if which == "apply":
+            self._stash_edits()
+        out = []
+        for p in self.result_.plans:
+            if which == "remove":
+                lines = list(p.undo)
+            else:
+                text = self._edited.get(p.key)
+                lines = [x.rstrip() for x in text.splitlines() if x.strip()] if text is not None else list(p.lines)
+            out.append((p.key, p.label, p.vendor, lines))
+        return out
+
+    def _done(self, which: str) -> None:
+        self.choice = which
+        self.plans_out = self.final_plans(which)
+        self._save()
+        self.accept()
+
+
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def summary_text(plans: list[tuple[str, str, str, list[str]]]) -> str:
+    return "\n\n".join(f"! {label} ({'Junos commit' if vendor == 'juniper' else 'IOS, then write memory'})\n"
+                       + "\n".join(lines) for _k, label, vendor, lines in plans)

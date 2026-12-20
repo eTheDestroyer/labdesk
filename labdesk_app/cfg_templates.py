@@ -1,0 +1,641 @@
+"""Configuration templates: pick routers, fill a few fields, get the config for each router (Cisco IOS lines or
+Junos ``set``/``delete`` lines) plus the lines that take it out again.
+
+Pure: no UI, no device access.  The lab is described by ``Router`` (from the live probe facts: interfaces with
+their addresses, loopback, BGP AS, OSPF, the redacted running-config) and ``Wire`` (a cable between two
+routers).  ``collect(view, facts)`` builds both from LabDesk's view and facts.
+
+Templates (``TEMPLATES``): BGP (iBGP over loopbacks / eBGP over the cables), VRRP (one cable between two
+routers, optionally widening a /30 to /29 to make room for the virtual address), DMVPN (Cisco only: hub +
+spokes, phase 2/3, optional EIGRP over the tunnel) and SLA (IOS IP SLA + track; Junos RPM probe).
+
+``render(template_id, params, routers, wires)`` -> ``Result``: one ``RouterPlan`` per selected router, the
+problems that block applying (``errors``) and the things to know (``warnings``).  Nothing here guesses
+silently: a value it chose for you (a free tunnel number, a virtual address) is named in the notes.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass, field
+
+CISCO, JUNIPER = "cisco", "juniper"
+VENDORS = (CISCO, JUNIPER)
+
+
+# ------------------------------------------------------------------------------------------------ lab model
+
+@dataclass
+class Iface:
+    name: str                 # device name: GigabitEthernet0/3, ge-0/0/0.0, Loopback0, lo0.0
+    short: str                # Gi0/3, ge-0/0/0.0
+    ip: str | None = None
+    plen: int | None = None
+    up: bool = True
+
+    @property
+    def net(self) -> ipaddress.IPv4Network | None:
+        if not self.ip or self.plen is None:
+            return None
+        return ipaddress.ip_interface(f"{self.ip}/{self.plen}").network
+
+    @property
+    def loopback(self) -> bool:
+        return self.name.lower().startswith(("loopback", "lo0"))
+
+
+@dataclass
+class Router:
+    key: str
+    label: str
+    vendor: str
+    ifaces: list[Iface] = field(default_factory=list)
+    loopback: str | None = None
+    bgp_as: int | None = None
+    igp: bool = False                       # OSPF/EIGRP seen (loopbacks reachable for iBGP)
+    config: str = ""                        # redacted running-config (IOS) / display set (Junos)
+
+    def iface(self, name: str) -> Iface | None:
+        n = _norm(name)
+        return next((i for i in self.ifaces if _norm(i.name) == n or _norm(i.short) == n), None)
+
+    def used_numbers(self, kind: str) -> set[int]:
+        pat = {"tunnel": r"^interface Tunnel(\d+)", "sla": r"^ip sla (\d+)\s*$", "track": r"^track (\d+) ",
+               "rpm": r"services rpm probe LD-SLA-(\d+) "}[kind]
+        return {int(m) for m in re.findall(pat, self.config, re.M)}
+
+    @property
+    def nets(self) -> list[ipaddress.IPv4Network]:
+        return [i.net for i in self.ifaces if i.net is not None]
+
+
+@dataclass
+class Wire:
+    a: str                    # router key
+    a_if: str                 # interface name on a
+    b: str
+    b_if: str
+
+
+def _norm(name: str) -> str:
+    return name.strip().lower().replace("gigabitethernet", "gi").replace("loopback", "lo")
+
+
+def _short(name: str) -> str:
+    return re.sub(r"^GigabitEthernet", "Gi", re.sub(r"^Loopback", "Lo", name))
+
+
+# --------------------------------------------------------------------------------------------- fields
+
+@dataclass
+class Field:
+    id: str
+    label: str
+    kind: str                 # int | ip | prefix | choice | bool | router | wire | text
+    default: object = None
+    choices: tuple = ()
+    help: str = ""
+    lo: int | None = None
+    hi: int | None = None
+
+
+@dataclass
+class RouterPlan:
+    key: str
+    label: str
+    vendor: str
+    lines: list[str]
+    undo: list[str]
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Result:
+    plans: list[RouterPlan] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors and bool(self.plans)
+
+
+@dataclass
+class Template:
+    id: str
+    title: str
+    fields: list[Field]
+    vendors: tuple = VENDORS
+    blurb: str = ""
+
+
+TEMPLATES: dict[str, Template] = {
+    "bgp": Template("bgp", "BGP", [
+        Field("asn", "AS number", "int", 65000, lo=1, hi=4294967295,
+              help="iBGP: every router uses it. eBGP: the first router uses it, the next ones +1, +2, ..."),
+        Field("mode", "Peering", "choice", "ibgp", choices=(("ibgp", "iBGP: one AS, full mesh over loopbacks"),
+                                                            ("ebgp", "eBGP: an AS per router, over the cables"))),
+        Field("adv_lo", "Advertise the loopbacks", "bool", True),
+        Field("adv_links", "Advertise the cables between them", "bool", False),
+    ], blurb="Peers every selected router with every other one."),
+    "vrrp": Template("vrrp", "VRRP", [
+        Field("wire", "Cable", "wire", None, help="VRRP runs on one cable between two of the selected routers."),
+        Field("group", "Group", "int", 1, lo=1, hi=255),
+        Field("vip", "Virtual address", "ip", "", help="Empty: the first free address of the cable's subnet."),
+        Field("prio", "Priority of the first router (master)", "int", 110, lo=1, hi=254),
+        Field("preempt", "Preempt", "bool", True),
+        Field("widen", "Widen a full /30 to /29 (both ends keep their address)", "bool", False),
+    ], blurb="A shared gateway address on one cable; the first router (in the order ticked) is the master."),
+    "dmvpn": Template("dmvpn", "DMVPN", [
+        Field("hub", "Hub", "router", None),
+        Field("tunnel", "Tunnel number", "int", None, lo=0, hi=2147483647, help="Empty: the first free from 100."),
+        Field("net", "Tunnel network", "prefix", "172.16.100.0/24"),
+        Field("nhrp", "NHRP network-id", "int", None, lo=1, hi=4294967295, help="Empty: the tunnel number."),
+        Field("key", "Tunnel key", "int", None, lo=0, hi=4294967295, help="Empty: the tunnel number."),
+        Field("phase", "Phase", "choice", "3", choices=(("2", "Phase 2 (spoke-to-spoke, no redirect)"),
+                                                        ("3", "Phase 3 (redirect + shortcut)"))),
+        Field("routing", "Routing over the tunnel", "choice", "eigrp",
+              choices=(("none", "None"), ("eigrp", "EIGRP (tunnel + loopbacks)"))),
+        Field("eigrp_as", "EIGRP AS", "int", 100, lo=1, hi=65535),
+    ], vendors=(CISCO,), blurb="mGRE + NHRP. Cisco IOS only (Junos has no DMVPN)."),
+    "sla": Template("sla", "SLA", [
+        Field("target", "Target address", "ip", "", help="Empty: each router pings the far end of its first cable "
+                                                         "to another selected router."),
+        Field("sla_id", "SLA / probe number", "int", None, lo=1, hi=2147483647, help="Empty: the first free from 10."),
+        Field("freq", "Every (seconds)", "int", 10, lo=1, hi=255),
+        Field("track", "Add a track object (IOS)", "bool", True),
+    ], blurb="A ping probe: IOS IP SLA (+ track), Junos RPM."),
+}
+
+
+# ----------------------------------------------------------------------------------------------- helpers
+
+def _int(params: dict, f: Field, errors: list[str]) -> int | None:
+    v = params.get(f.id, f.default)
+    if v in (None, ""):
+        return None
+    try:
+        n = int(str(v).strip())
+    except ValueError:
+        errors.append(f"{f.label}: {v!r} is not a whole number")
+        return None
+    if (f.lo is not None and n < f.lo) or (f.hi is not None and n > f.hi):
+        errors.append(f"{f.label}: must be {f.lo}..{f.hi}")
+        return None
+    return n
+
+
+def _ip(params: dict, fid: str, label: str, errors: list[str]) -> ipaddress.IPv4Address | None:
+    v = str(params.get(fid) or "").strip()
+    if not v:
+        return None
+    try:
+        return ipaddress.IPv4Address(v)
+    except ValueError:
+        errors.append(f"{label}: {v!r} is not an IPv4 address")
+        return None
+
+
+def _mask(plen: int) -> str:
+    return str(ipaddress.IPv4Network(f"0.0.0.0/{plen}").netmask)
+
+
+def _junos_unit(name: str) -> tuple[str, str]:
+    """ge-0/0/0.0 -> (ge-0/0/0, 0); ge-0/0/0 -> (ge-0/0/0, 0)."""
+    phys, _, unit = name.partition(".")
+    return phys, unit or "0"
+
+
+def _wires_between(keys: list[str], wires: list[Wire]) -> list[Wire]:
+    ks = set(keys)
+    return [w for w in wires if w.a in ks and w.b in ks and w.a != w.b]
+
+
+def wire_id(w: Wire, routers: dict[str, Router]) -> str:
+    ra, rb = routers.get(w.a), routers.get(w.b)
+    return f"{ra.label if ra else w.a} {_short(w.a_if)} - {rb.label if rb else w.b} {_short(w.b_if)}"
+
+
+def _had(r: Router, line: str, section: str | None = None) -> bool:
+    """``line`` is already in the router's config (inside ``section`` when given): Remove must leave it."""
+    if not r.config:
+        return False
+    text = r.config
+    if section is not None:
+        m = re.search(rf"^{re.escape(section)}\s*\n((?:[ !].*\n?)*)", text, re.M)
+        if m is None:
+            return False
+        text = m.group(1)
+    return re.search(rf"^\s*{re.escape(line.strip())}\s*$", text, re.M) is not None
+
+
+def _first_free(used: set[int], start: int) -> int:
+    n = start
+    while n in used:
+        n += 1
+    return n
+
+
+# -------------------------------------------------------------------------------------------------- BGP
+
+def _bgp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    t = TEMPLATES["bgp"]
+    f = {x.id: x for x in t.fields}
+    asn = _int(params, f["asn"], res.errors)
+    mode = params.get("mode", "ibgp")
+    adv_lo, adv_links = bool(params.get("adv_lo", True)), bool(params.get("adv_links", False))
+    if asn is None or len(sel) < 2:
+        if len(sel) < 2:
+            res.errors.append("BGP needs at least two routers")
+        return
+    keys = [r.key for r in sel]
+    by = {r.key: r for r in sel}
+    links = _wires_between(keys, wires)
+    my_as = {r.key: (asn if mode == "ibgp" else asn + i) for i, r in enumerate(sel)}
+    for r in sel:
+        if r.bgp_as is not None and r.bgp_as != my_as[r.key]:
+            res.errors.append(f"{r.label} already runs BGP AS {r.bgp_as} (a router runs one BGP AS); "
+                              f"use AS {r.bgp_as} or remove that BGP first")
+    link_nets: dict[str, list[ipaddress.IPv4Network]] = {r.key: [] for r in sel}
+    for w in links:
+        ia, ib = by[w.a].iface(w.a_if), by[w.b].iface(w.b_if)
+        for k, i in ((w.a, ia), (w.b, ib)):
+            if i is not None and i.net is not None and i.net not in link_nets[k]:
+                link_nets[k].append(i.net)
+    peers: dict[str, list[tuple[str, int, bool]]] = {r.key: [] for r in sel}      # (peer ip, peer as, ibgp)
+    if mode == "ibgp":
+        missing = [r.label for r in sel if not r.loopback]
+        if missing:
+            res.errors.append(f"iBGP peers over loopbacks: no loopback address read on {', '.join(missing)}")
+            return
+        for r in sel:
+            peers[r.key] = [(o.loopback, asn, True) for o in sel if o.key != r.key]
+        if not all(r.igp for r in sel):
+            res.warnings.append("iBGP over loopbacks needs a route to every loopback (OSPF/EIGRP or static); "
+                                f"no IGP seen on {', '.join(r.label for r in sel if not r.igp)}")
+    else:
+        for w in links:
+            ia, ib = by[w.a].iface(w.a_if), by[w.b].iface(w.b_if)
+            if ia is None or ib is None or not ia.ip or not ib.ip:
+                res.warnings.append(f"cable {wire_id(w, by)}: an end has no address, no session on it")
+                continue
+            peers[w.a].append((ib.ip, my_as[w.b], False))
+            peers[w.b].append((ia.ip, my_as[w.a], False))
+        lonely = [r.label for r in sel if not peers[r.key]]
+        if lonely:
+            res.warnings.append(f"eBGP runs over the cables: {', '.join(lonely)} has no cable to another selected "
+                                "router, so no session")
+    for r in sel:
+        a = my_as[r.key]
+        if r.vendor == CISCO:
+            lines = [f"router bgp {a}"]
+            undo = [f"router bgp {a}"]
+            if r.loopback and r.bgp_as is None:          # a new router-id on a running BGP resets every session
+                lines.append(f" bgp router-id {r.loopback}")
+                lines.append(" bgp log-neighbor-changes")
+            sec = f"router bgp {a}"
+            for ip, pas, ib in peers[r.key]:
+                lines.append(f" neighbor {ip} remote-as {pas}")
+                if ib:
+                    lines.append(f" neighbor {ip} update-source Loopback0")
+                if not _had(r, f"neighbor {ip} remote-as {pas}", sec):
+                    undo.append(f" no neighbor {ip}")
+            nets = ([f"network {r.loopback} mask 255.255.255.255"] if adv_lo and r.loopback else []) + \
+                ([f"network {n.network_address} mask {n.netmask}" for n in link_nets[r.key]] if adv_links else [])
+            for n in nets:
+                lines.append(" " + n)
+                if not _had(r, n, sec):
+                    undo.append(" no " + n)
+            if r.bgp_as is None:
+                undo = [f"no router bgp {a}"]              # LabDesk made the whole process: take it all out
+        else:
+            grp = "LD-IBGP" if mode == "ibgp" else "LD-EBGP"
+            lines = [f"set routing-options autonomous-system {a}"]
+            if r.loopback:
+                lines.append(f"set routing-options router-id {r.loopback}")
+            lines.append(f"set protocols bgp group {grp} type {'internal' if mode == 'ibgp' else 'external'}")
+            if mode == "ibgp" and r.loopback:
+                lines.append(f"set protocols bgp group {grp} local-address {r.loopback}")
+            for ip, pas, ib in peers[r.key]:
+                lines.append(f"set protocols bgp group {grp} neighbor {ip}" + ("" if ib else f" peer-as {pas}"))
+            pol = "LD-BGP-OUT"
+            terms = []
+            if adv_lo and r.loopback:
+                terms.append(("lo", [f"{r.loopback}/32"]))
+            if adv_links and link_nets[r.key]:
+                terms.append(("links", [str(n) for n in link_nets[r.key]]))
+            for name, nets in terms:
+                lines.append(f"set policy-options policy-statement {pol} term {name} from protocol direct")
+                for n in nets:
+                    lines.append(f"set policy-options policy-statement {pol} term {name} from route-filter {n} exact")
+                lines.append(f"set policy-options policy-statement {pol} term {name} then accept")
+            if terms:
+                lines.append(f"set protocols bgp group {grp} export {pol}")
+            undo = [f"delete protocols bgp group {grp}"] + ([f"delete policy-options policy-statement {pol}"]
+                                                            if terms else [])
+        notes = [f"AS {a}"] + ([f"peers: {', '.join(p[0] for p in peers[r.key])}"] if peers[r.key] else [])
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
+
+
+# ------------------------------------------------------------------------------------------------- VRRP
+
+def _vrrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    t = TEMPLATES["vrrp"]
+    f = {x.id: x for x in t.fields}
+    by = {r.key: r for r in sel}
+    cands = _wires_between([r.key for r in sel], wires)
+    wid = params.get("wire")
+    w = next((x for x in cands if wire_id(x, by) == wid), cands[0] if len(cands) == 1 and not wid else None)
+    if w is None:
+        res.errors.append("pick the cable to run VRRP on" if cands else
+                          "VRRP needs two selected routers with a cable between them")
+        return
+    group = _int(params, f["group"], res.errors)
+    prio = _int(params, f["prio"], res.errors)
+    vip = _ip(params, "vip", f["vip"].label, res.errors)
+    if group is None or prio is None:
+        return
+    order = [r.key for r in sel if r.key in (w.a, w.b)]          # ticked order: the first is the master
+    ends = {w.a: by[w.a].iface(w.a_if), w.b: by[w.b].iface(w.b_if)}
+    if any(i is None or not i.ip or i.plen is None for i in ends.values()):
+        res.errors.append(f"cable {wire_id(w, by)}: both ends need an address read by the probe")
+        return
+    ia, ib = ends[w.a], ends[w.b]
+    if ia.net != ib.net:
+        res.errors.append(f"cable {wire_id(w, by)}: the ends are in different subnets ({ia.net}, {ib.net})")
+        return
+    net, plen, widened = ia.net, ia.plen, False
+    used = {ipaddress.IPv4Address(ia.ip), ipaddress.IPv4Address(ib.ip)}
+    free = [h for h in net.hosts() if h not in used]
+    if not free and vip is None:
+        if plen == 30 and params.get("widen"):
+            net = ipaddress.ip_network(f"{net.network_address}/29", strict=False)
+            others = [n for r in by.values() for i in r.ifaces if i.net is not None and i not in ends.values()
+                      for n in [i.net] if n.overlaps(net)]
+            if others:
+                res.errors.append(f"widening to {net} overlaps {others[0]} on a router")
+                return
+            plen, widened = 29, True
+            free = [h for h in net.hosts() if h not in used]
+        else:
+            res.errors.append(f"{net} has no free address for the virtual gateway"
+                              + (": tick 'Widen a full /30 to /29'" if plen == 30 else ""))
+            return
+    if vip is None:
+        vip = free[0]
+        res.warnings.append(f"virtual address {vip} (the first free one in {net})")
+    elif vip not in net or vip in used or vip in (net.network_address, net.broadcast_address):
+        res.errors.append(f"virtual address {vip} must be a free host address in {net}")
+        return
+    pre = bool(params.get("preempt", True))
+    for k in order:
+        r, i = by[k], ends[k]
+        p = prio if k == order[0] else 100
+        if r.vendor == CISCO:
+            lines = [f"interface {i.name}"]
+            if widened:
+                lines.append(f" ip address {i.ip} {_mask(plen)}")
+            lines += [f" vrrp {group} description LabDesk VRRP {group}", f" vrrp {group} ip {vip}",
+                      f" vrrp {group} priority {p}", f" {'' if pre else 'no '}vrrp {group} preempt"]
+            undo = [f"interface {i.name}", f" no vrrp {group}"]
+        else:
+            phys, unit = _junos_unit(i.name)
+            base = f"set interfaces {phys} unit {unit} family inet address {i.ip}/{plen}"
+            lines = []
+            if widened:
+                lines.append(f"delete interfaces {phys} unit {unit} family inet address {i.ip}/{i.plen}")
+            lines += [f"{base} vrrp-group {group} virtual-address {vip}", f"{base} vrrp-group {group} priority {p}",
+                      f"{base} vrrp-group {group} accept-data"]
+            lines.append(f"{base} vrrp-group {group} preempt" if pre else f"{base} vrrp-group {group} no-preempt")
+            undo = [f"delete interfaces {phys} unit {unit} family inet address {i.ip}/{plen} vrrp-group {group}"]
+        notes = [f"{'master' if k == order[0] else 'backup'} (priority {p}) on {_short(i.name)}"]
+        if widened:
+            notes.append(f"{_short(i.name)} widened to /{plen}; the remove lines keep /{plen}")
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
+
+
+# ------------------------------------------------------------------------------------------------ DMVPN
+
+def _src_iface(r: Router, peers: list[Router], wires: list[Wire]) -> Iface | None:
+    """The underlay interface: the one on a cable to one of ``peers`` (spoke: the hub; hub: the spokes), else
+    the first up non-loopback, non-tunnel interface with an address."""
+    keys = {p.key for p in peers if p.key != r.key}
+    for w in wires:
+        if r.key in (w.a, w.b) and (w.b if w.a == r.key else w.a) in keys:
+            i = r.iface(w.a_if if w.a == r.key else w.b_if)
+            if i is not None and i.ip:
+                return i
+    cand = [i for i in r.ifaces if i.ip and not i.loopback and i.up and not i.name.lower().startswith("tunnel")]
+    return cand[0] if cand else None
+
+
+def _dmvpn(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    t = TEMPLATES["dmvpn"]
+    f = {x.id: x for x in t.fields}
+    juni = [r.label for r in sel if r.vendor != CISCO]
+    if juni:
+        res.errors.append(f"DMVPN is Cisco only: untick {', '.join(juni)}")
+        return
+    if len(sel) < 2:
+        res.errors.append("DMVPN needs a hub and at least one spoke")
+        return
+    hub = next((r for r in sel if r.key == params.get("hub")), sel[0])
+    try:
+        net = ipaddress.IPv4Network(str(params.get("net") or f["net"].default), strict=True)
+    except ValueError as e:
+        res.errors.append(f"Tunnel network: {e}")
+        return
+    if net.num_addresses - 2 < len(sel):
+        res.errors.append(f"{net} is too small for {len(sel)} routers")
+        return
+    for r in sel:
+        clash = next((n for n in r.nets if n.overlaps(net)), None)
+        if clash is not None:
+            res.errors.append(f"{net} overlaps {clash} on {r.label}")
+            return
+    tun = _int(params, f["tunnel"], res.errors)
+    if tun is None:
+        tun = _first_free(set().union(*(r.used_numbers("tunnel") for r in sel)), 100)
+        res.warnings.append(f"tunnel number {tun} (the first free one from 100)")
+    else:
+        busy = [r.label for r in sel if tun in r.used_numbers("tunnel")]
+        if busy:
+            res.errors.append(f"Tunnel{tun} already exists on {', '.join(busy)}")
+            return
+    nhrp = _int(params, f["nhrp"], res.errors) or tun
+    key = _int(params, f["key"], res.errors)
+    key = tun if key is None else key
+    phase = str(params.get("phase", "3"))
+    routing = params.get("routing", "eigrp")
+    eas = _int(params, f["eigrp_as"], res.errors) or 100
+    hosts = list(net.hosts())
+    hub_src = _src_iface(hub, sel, wires)
+    if hub_src is None:
+        res.errors.append(f"{hub.label}: no interface with an address for the tunnel source")
+        return
+    order = [hub] + [r for r in sel if r.key != hub.key]
+    for n, r in enumerate(order):
+        tip = hosts[n]
+        if r is hub:
+            src = hub_src
+        else:
+            src = _src_iface(r, [hub], wires)
+            if src is None:
+                res.errors.append(f"{r.label}: no interface with an address for the tunnel source")
+                continue
+            if src.net is None or ipaddress.IPv4Address(hub_src.ip) not in src.net:
+                res.warnings.append(f"{r.label}: the hub's address {hub_src.ip} is not on {_short(src.name)}; "
+                                    f"{r.label} needs a route to it")
+        lines = [f"interface Tunnel{tun}", f" description LabDesk DMVPN {'hub' if r is hub else 'spoke'}",
+                 f" ip address {tip} {net.netmask}", " no ip redirects", " ip mtu 1400", " ip tcp adjust-mss 1360",
+                 f" ip nhrp network-id {nhrp}"]
+        if r is hub:
+            lines.append(" ip nhrp map multicast dynamic")
+            if phase == "3":
+                lines.append(" ip nhrp redirect")
+            if routing == "eigrp":
+                lines.append(f" no ip split-horizon eigrp {eas}")
+                if phase == "2":
+                    lines.append(f" no ip next-hop-self eigrp {eas}")
+        else:
+            lines.append(f" ip nhrp nhs {hosts[0]} nbma {hub_src.ip} multicast")
+            if phase == "3":
+                lines.append(" ip nhrp shortcut")
+        lines += [f" tunnel source {src.name}", " tunnel mode gre multipoint", f" tunnel key {key}"]
+        undo = [f"no interface Tunnel{tun}"]
+        if routing == "eigrp":
+            nets = [f" network {net.network_address} {net.hostmask}"]
+            if r.loopback:
+                nets.append(f" network {r.loopback} 0.0.0.0")
+            lines += [f"router eigrp {eas}"] + nets
+            sec = f"router eigrp {eas}"
+            if not re.search(rf"^{sec}\s*$", r.config, re.M):
+                undo.append(f"no {sec}")                      # LabDesk made the process
+            else:
+                gone = [" no" + x for x in nets if not _had(r, x, sec)]
+                undo += [sec] + gone if gone else []
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo,
+                                    [f"{'hub' if r is hub else 'spoke'} {tip}, source {_short(src.name)}"]))
+
+
+# -------------------------------------------------------------------------------------------------- SLA
+
+def _sla(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    t = TEMPLATES["sla"]
+    f = {x.id: x for x in t.fields}
+    target = _ip(params, "target", f["target"].label, res.errors)
+    sid = _int(params, f["sla_id"], res.errors)
+    freq = _int(params, f["freq"], res.errors)
+    if freq is None or not sel:
+        if not sel:
+            res.errors.append("tick at least one router")
+        return
+    by = {r.key: r for r in sel}
+    if sid is None:
+        sid = _first_free(set().union(*(r.used_numbers("sla") | r.used_numbers("track") | r.used_numbers("rpm")
+                                        for r in sel)), 10)
+        res.warnings.append(f"SLA number {sid} (the first free one from 10)")
+    links = _wires_between(list(by), wires)
+    for r in sel:
+        tgt, src = target, None
+        if tgt is None:
+            for w in links:
+                if r.key in (w.a, w.b):
+                    mine = r.iface(w.a_if if w.a == r.key else w.b_if)
+                    far = by[w.b if w.a == r.key else w.a].iface(w.b_if if w.a == r.key else w.a_if)
+                    if far is not None and far.ip:
+                        tgt, src = ipaddress.IPv4Address(far.ip), mine
+                        break
+            if tgt is None:
+                res.errors.append(f"{r.label}: give a target address (no cable to another selected router)")
+                continue
+        else:
+            src = next((i for i in r.ifaces if i.net is not None and tgt in i.net and not i.loopback), None)
+        if r.vendor == CISCO:
+            if sid in r.used_numbers("sla"):
+                res.errors.append(f"{r.label}: ip sla {sid} exists already")
+                continue
+            echo = f" icmp-echo {tgt}" + (f" source-interface {src.name}" if src is not None else "")
+            lines = [f"ip sla {sid}", echo, f" frequency {freq}",
+                     f"ip sla schedule {sid} life forever start-time now"]
+            undo = [f"no ip sla {sid}"]
+            if params.get("track", True):
+                lines.append(f"track {sid} ip sla {sid} reachability")
+                undo.insert(0, f"no track {sid}")
+        else:
+            p = f"set services rpm probe LD-SLA-{sid} test icmp"
+            lines = [f"{p} probe-type icmp-ping", f"{p} target address {tgt}", f"{p} probe-count 1",
+                     f"{p} probe-interval {freq}", f"{p} test-interval {freq}"]
+            if src is not None and src.ip:
+                lines.append(f"{p} source-address {src.ip}")
+            undo = [f"delete services rpm probe LD-SLA-{sid}"]
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo,
+                                    [f"pings {tgt} every {freq} s" + (f" from {_short(src.name)}" if src else "")]))
+
+
+_RENDER = {"bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla}
+
+
+def render(template_id: str, params: dict, routers: list[Router], wires: list[Wire]) -> Result:
+    """The config of each ticked router (``params['routers']``: keys in the ticked order) for the template."""
+    res = Result()
+    by = {r.key: r for r in routers}
+    sel = [by[k] for k in params.get("routers") or [] if k in by]
+    if not sel:
+        res.errors.append("tick the routers to configure")
+        return res
+    t = TEMPLATES[template_id]
+    bad = [r.label for r in sel if r.vendor not in t.vendors]
+    if bad and template_id != "dmvpn":
+        res.errors.append(f"{t.title} is not available for {', '.join(bad)}")
+        return res
+    _RENDER[template_id](params, sel, wires, res)
+    return res
+
+
+def wire_choices(routers: list[Router], wires: list[Wire], keys: list[str]) -> list[str]:
+    by = {r.key: r for r in routers}
+    return [wire_id(w, by) for w in _wires_between(keys, wires)]
+
+
+# ------------------------------------------------------------------------------------- from LabDesk state
+
+def collect(view, facts: dict) -> tuple[list[Router], list[Wire]]:
+    """Routers and router-to-router cables from a LabView (controller.poll) and the telemetry facts.  A
+    router not read yet still appears (no interfaces) so the dialog can say why it cannot be configured."""
+    routers: list[Router] = []
+    keys = set()
+    for nv in getattr(view, "nodes", []) or []:
+        dt = nv.dtype
+        if getattr(dt, "vendor", "") not in VENDORS or getattr(dt, "shape", "") != "router":
+            continue
+        vendor = dt.vendor
+        nf = facts.get(nv.key)
+        r = Router(nv.key, nv.label, vendor)
+        if nf is not None:
+            if nf.ifaces is not None:
+                for i in nf.ifaces.value.values():
+                    r.ifaces.append(Iface(i.name, i.short, i.ip, i.prefixlen,
+                                          up=(i.oper or "up") == "up" and (i.admin or "up") == "up"))
+            r.loopback = nf.loopback
+            if nf.bgp is not None and nf.bgp.value is not None and nf.bgp.value.active:
+                try:
+                    r.bgp_as = int(nf.bgp.value.local_as)
+                except (TypeError, ValueError):
+                    r.bgp_as = None
+            r.igp = bool(nf.ospf_running is not None and nf.ospf_running.value) or \
+                bool(nf.ospf_nbrs is not None and nf.ospf_nbrs.value)
+            if nf.config is not None and nf.config.value is not None:
+                r.config = nf.config.value.text or ""
+                r.igp = r.igp or "router eigrp" in r.config or "router ospf" in r.config
+        routers.append(r)
+        keys.add(nv.key)
+    wires = []
+    for lv in getattr(view, "links", []) or []:
+        if lv.a in keys and lv.b in keys:
+            tele = getattr(lv, "tele", None)
+            ia = getattr(tele, "iface_a", None)
+            ib = getattr(tele, "iface_b", None)
+            wires.append(Wire(lv.a, ia.name if ia is not None else lv.label_a,
+                              lv.b, ib.name if ib is not None else lv.label_b))
+    return routers, wires
