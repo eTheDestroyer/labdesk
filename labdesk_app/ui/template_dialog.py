@@ -298,6 +298,13 @@ class TemplateDialog(LabDeskDialog):
     def _done(self, which: str) -> None:
         plans = self.final_plans(which)
         for _k, label, vendor, lines in plans:
+            if vendor == CT.CISCO and CT.junos_in(lines):
+                found = CT.junos_in(lines)
+                self._error("Junos configuration on a Cisco router",
+                            f"{label} is a Cisco router: its lines contain "
+                            f"{', '.join(n for n, _a in found)}, which only Junos understands.",
+                            CT.junos_text(found, label) + ". Edit the lines of " + label + " and try again.")
+                return
             found = CT.proprietary_in(lines) if vendor == CT.JUNIPER else []
             if found:
                 self._error("Cisco protocol on a Juniper router",

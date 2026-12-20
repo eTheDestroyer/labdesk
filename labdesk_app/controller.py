@@ -985,6 +985,12 @@ class LabController:
         for key, label, vendor, lines in plans:
             if not lines:
                 continue
+            from . import cfg_templates as CT
+            wrong = CT.proprietary_in(lines) if vendor == "juniper" else CT.junos_in(lines)
+            if wrong:                       # the other vendor's protocol / syntax: refused before anything is typed
+                out.append((False, f"{label}: not sent - " + (CT.proprietary_text(wrong, label) if vendor == "juniper"
+                                                              else CT.junos_text(wrong, label))))
+                continue
             try:
                 if vendor == "juniper":
                     r = self.telemetry.configure_junos(key, lines, comment=comment)

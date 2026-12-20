@@ -580,3 +580,76 @@ def test_error_popup_builds():
     app = QApplication.instance() or QApplication([])
     QTimer.singleShot(50, lambda: [w.accept() for w in app.topLevelWidgets() if isinstance(w, dialogs.QDialog)])
     dialogs.error(None, "EIGRP on a Juniper router", "R6 can't run it", "use OSPF or BGP")
+
+
+# ---------------------------------------------------------------------------- Junos-only on a Cisco router
+
+@pytest.mark.parametrize("line,name", [
+    ("set services rpm probe X test icmp target address 1.1.1.1", "RPM probes"),
+    ("set routing-instances CUST instance-type vrf", "routing instances"),
+    ("set firewall family inet filter F term t then accept", "firewall filters"),
+    ("set policy-options policy-statement EXP term 1 then accept", "policy statements"),
+    ("set virtual-chassis member 0 priority 255", "Virtual Chassis (VCCP, Juniper proprietary)"),
+    ("set protocols ospf area 0.0.0.0 interface ge-0/0/0.0", "Junos configuration (set / delete / { } lines)"),
+    ("protocols {", "Junos configuration (set / delete / { } lines)"),
+    ("commit", "Junos configuration (set / delete / { } lines)"),
+])
+def test_junos_found(line, name):
+    assert name in [n for n, _a in T.junos_in([line])]
+
+
+@pytest.mark.parametrize("line", [
+    " set local-preference 200", "route-map RM permit 10", " set ip next-hop 10.0.0.1",
+    'interface GigabitEthernet0/0', " description set this { up }", "ip access-list extended FIREWALL",
+])
+def test_junos_not_found_in_ios(line):
+    assert T.junos_in([line]) == []
+
+
+@pytest.mark.parametrize("tid", list(T.TEMPLATES))
+def test_no_template_trips_its_own_guards(tid):
+    routers, wires = lab()
+    for keys in (["r1", "r2", "r3"], ["r5", "r6"]):
+        params = {"routers": keys, "widen": True, "dest": "192.0.2.0/24", "where": "in", "nh": "",
+                  "target": "10.0.56.2" if "r5" in keys else ""}
+        res = render(tid, params, routers, wires)
+        for p in res.plans:
+            for lines in (p.lines, p.undo):
+                assert (T.proprietary_in(lines) if p.vendor == JUNIPER else T.junos_in(lines)) == [], (tid, p.label)
+
+
+def test_dialog_refuses_junos_lines_for_cisco_and_controller_refuses_too():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui.template_dialog import TemplateDialog
+    app = QApplication.instance() or QApplication([])
+    routers, wires = lab()
+    dlg = TemplateDialog(routers, wires, start="sla")
+    popups = []
+    dlg._error = lambda title, text, detail="": popups.append((title, text, detail))
+    items = {dlg.rlist.item(i).data(Qt.UserRole): dlg.rlist.item(i) for i in range(dlg.rlist.count())}
+    items["r1"].setCheckState(Qt.Checked)
+    dlg.widgets["target"].setText("8.8.8.8")
+    dlg._render()
+    ed = dlg.preview.widget(0)
+    ed.setPlainText("set services rpm probe LD-SLA-10 test icmp target address 8.8.8.8")
+    dlg._done("apply")
+    assert dlg.choice is None and popups[-1][0] == "Junos configuration on a Cisco router"
+    assert "IP SLA" in popups[-1][2]
+    dlg.deleteLater()
+    app.processEvents()
+
+    from labdesk_app.controller import LabController
+    sent = []
+    fake = LabController.__new__(LabController)
+    fake.telemetry = NS(configure=lambda *a, **k: sent.append(a) or NS(ok=True, text="ok"),
+                        configure_junos=lambda *a, **k: sent.append(a) or NS(ok=True, text="ok"))
+    out = LabController.apply_template_plans(fake, [
+        ("r1", "R1", CISCO, ["set protocols ospf area 0 interface ge-0/0/0.0"]),
+        ("r6", "R6", JUNIPER, ["set protocols eigrp 100"]),
+        ("r2", "R2", CISCO, ["router ospf 1", " network 2.2.2.2 0.0.0.0 area 0"])])
+    assert [ok for ok, _t in out] == [False, False, True]
+    assert "not sent" in out[0][1] and "EIGRP" in out[1][1]
+    assert [a[0] for a in sent] == ["r2"]                           # only the good plan reached a router
