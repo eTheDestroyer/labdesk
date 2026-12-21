@@ -2102,6 +2102,23 @@ class MainWindow(QMainWindow):
         self.runner.submit(self.ctl.wipe, key, on_done=lambda _: (self.log(f"{lbl} wiped", "ok"), self.poll()),
                            on_error=self.on_error(f"wipe {lbl}", True))
 
+    def factory_reset_node(self, key):                      # LabDesk: factory reset
+        from .. import factory_reset as FR
+        from .factory_reset_dialog import FactoryResetDialog
+        item = self.scene.nodes.get(key)
+        if not item:
+            return
+        lbl, vendor = self._label(key), item.dtype.vendor
+        where = FR.backups_root() / f"{FR._slug(self.ctl.lab_title or 'lab')}-<today>"
+        dlg = FactoryResetDialog(lbl, vendor, str(where), self,
+                                 running=item.state in ("BOOTED", "running"))
+        if dlg.exec() != QDialog.Accepted or not dlg.confirmed():
+            return
+        self.log(f"factory reset {lbl}: backing up, then erasing (login kept)…", "warn")
+        self.runner.submit(self.ctl.factory_reset, key, lbl, vendor,
+                           on_done=lambda msg: (self.log(msg, "ok"), self.notify(msg, "ok"), self.poll()),
+                           on_error=self.on_error(f"factory reset {lbl}", True))
+
     def edit_config(self, key):
         lbl = self._label(key)
         self.runner.submit(self.ctl.get_config, key, on_done=lambda text: self._config_dialog(key, lbl, text),
@@ -2933,6 +2950,9 @@ class MainWindow(QMainWindow):
             c = m.addAction(icons.icon("document-edit"), "Edit startup config…")
             c.setEnabled(not no_console)
             c.triggered.connect(lambda: self.edit_config(key))
+        if (router or item.dtype.shape == "router") and item.dtype.vendor in ("cisco", "juniper"):   # LabDesk: factory reset
+            m.addAction(icons.icon("edit-clear-all", "danger"), "Factory reset…").triggered.connect(
+                lambda: self.factory_reset_node(key))
         m.addSeparator()
         m.addAction(icons.icon("edit-rename"), "Rename… (F2)").triggered.connect(lambda: self.rename_node(key))
         if self.has_show_script(key):

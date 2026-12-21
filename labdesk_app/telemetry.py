@@ -2100,6 +2100,29 @@ class TelemetryEngine:
                 pass
         return ActionResult(r.ok, r.reason, {"compare": r.compare})
 
+    def factory_reset_junos(self, node_key: str, save_backup, dry_run: bool = False) -> ActionResult:
+        """Factory default that keeps LabDesk's access on a vJunos (junos_config.factory_reset) - a user action
+        (the dialog made them type the router's name).  Re-reads the router afterwards."""
+        from . import junos_config as JC
+        n = self.topo.nodes.get(node_key) if self.topo else None
+        if n is None or not self._is_junos(node_key) or not n.booted:
+            return ActionResult(False, "not a running Juniper router")
+        host = self.kvm_mgmt.get(node_key)
+        if not host:
+            return ActionResult(False, "no management IP saved for the Juniper collector")
+        user, pw = self._junos_login(n)
+        if not user or not pw:
+            return ActionResult(False, self.JUNOS_NO_LOGIN)
+        resetter = getattr(self, "junos_resetter", None) or JC.factory_reset
+        r = resetter(host, user, pw, mgmt_ip=host, hostname=n.label, save_backup=save_backup, dry_run=dry_run)
+        if r.ok and not dry_run:
+            self._event("SIM", "sim", "warn", f"{n.label}: factory reset (access kept)", [node_key])
+            try:
+                self.refresh_config(node_key)
+            except Exception:  # noqa: BLE001
+                pass
+        return ActionResult(r.ok, r.reason)
+
     def _label(self, nk: str | None) -> str:
         if not nk or not self.topo or nk not in self.topo.nodes:
             return nk or "?"

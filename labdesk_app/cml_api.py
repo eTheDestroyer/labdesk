@@ -413,6 +413,10 @@ class CMLClient:
     def wipe_node(self, lab_id: str, node_id: str):
         return self.put(f"/labs/{self._q(lab_id)}/nodes/{self._q(node_id)}/wipe_disks", timeout=60)
 
+    def extract_configuration(self, lab_id: str, node_id: str):
+        """Copy a booted node's running config into its CML configuration field (CML reads it on the console)."""
+        return self.put(f"/labs/{self._q(lab_id)}/nodes/{self._q(node_id)}/extract_configuration", timeout=120)
+
     def node_state(self, lab_id: str, node_id: str) -> str:
         res = self.get(f"/labs/{self._q(lab_id)}/nodes/{self._q(node_id)}/state")
         if isinstance(res, dict):

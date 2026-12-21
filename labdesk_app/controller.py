@@ -1044,6 +1044,43 @@ class LabController:
                 out.append((False, f"{label}: {type(e).__name__}: {e}"))
         return out
 
+    def factory_reset(self, key: str, label: str, vendor: str) -> str:
+        """Erase a router's configuration but keep LabDesk's access (labdesk_app.factory_reset) - the user's
+        action (the dialog made them type the name).  The current config is backed up first; any failure before
+        the wipe leaves the router as it was."""
+        from . import factory_reset as FR
+        kind, ident = key.split(":", 1)
+        bdir = FR.backup_dir(self.lab_title or self._lab())
+        if vendor == "juniper":
+            if kind != "kvm" or self.telemetry is None:
+                raise CMLError(f"{label}: factory reset needs the Juniper router's SSH collector (telemetry on)")
+            r = self.telemetry.factory_reset_junos(key, lambda text: FR.save_backup(bdir, label, "running", text))
+            if not r.ok:
+                raise CMLError(f"{label}: {r.text}")
+            return f"{label}: {r.text}"
+        if vendor != "cisco" or kind != "cml":
+            raise CMLError(f"{label}: factory reset is for Cisco (CML) and Juniper routers")
+        lab_id = self._lab()
+        day0 = self.client.node_configuration(lab_id, ident)
+        saved = [FR.save_backup(bdir, label, "day0", day0)] if day0.strip() else []
+        running = ""
+        if self.client.node_state(lab_id, ident) == "BOOTED":
+            self.client.extract_configuration(lab_id, ident)       # fails -> nothing changed yet
+            running = self.client.node_configuration(lab_id, ident)
+            saved.append(FR.save_backup(bdir, label, "running", running))
+        if not saved:
+            raise CMLError(f"{label}: no configuration to back up - nothing was changed")
+        keep = FR.ios_keep_access(running or day0, label)
+        if not FR.ios_login_kept(keep):
+            raise CMLError(f"{label}: no username, enable secret or line password found - a reset would leave "
+                           "no login; nothing was changed")
+        self.wipe(key)
+        self._wait_state(ident, {"DEFINED_ON_CORE"}, 60)
+        self.client.update_node(lab_id, ident, configuration=keep)
+        self.start(key)
+        return (f"{label}: factory reset (login kept), booting again - about 2-3 minutes. "
+                f"Backup in {bdir}")
+
     def bundle_plan(self, link_keys: list[str], protocol: str = "lacp") -> "object":
         """'Bundle into EtherChannel…': a BundlePlan (etherchannel.py) for 2+ parallel cables between two IOS
         switches (read-only, no side effects).  Defaults: LACP active/active, the next free Port-channel number

@@ -75,6 +75,27 @@ class _Shell:
         return "\n".join(lines[:-1]).strip()
 
 
+def _connect(host: str, user: str, password: str, client_factory=None):
+    """(client, "") or (None, reason).  Known host keys only (RejectPolicy); the reason never holds the password."""
+    try:
+        if client_factory is not None:
+            return client_factory(), ""
+        import paramiko
+        client = paramiko.SSHClient()
+        kh = Path(config.KNOWN_HOSTS)
+        if kh.exists():
+            client.load_host_keys(str(kh))
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        client.connect(hostname=host, port=22, username=user, password=password, timeout=8,
+                       banner_timeout=8, auth_timeout=8, allow_agent=False, look_for_keys=False)
+        return client, ""
+    except Exception as e:  # noqa: BLE001  (never the password)
+        name = type(e).__name__
+        return None, ("login refused" if "Authentication" in name else
+                      "unknown or changed SSH host key (let the probe read the router first)"
+                      if name in ("SSHException", "BadHostKeyException") else f"ssh to {host}: {name}")
+
+
 def apply_set_lines(host: str, user: str, password: str, lines: list[str], comment: str = "LabDesk template",
                     *, timeout: float = 30.0, client_factory=None, dry_run: bool = False) -> JunosApply:
     """Apply ``lines`` in one commit (``dry_run``: stop after 'commit check' and roll back)."""
@@ -87,23 +108,8 @@ def apply_set_lines(host: str, user: str, password: str, lines: list[str], comme
     comment = re.sub(r"[^\w .,:/+\-]", "", comment)[:80] or "LabDesk"
     t0 = time.monotonic()
     res = JunosApply(False)
-    try:
-        if client_factory is not None:
-            client = client_factory()
-        else:
-            import paramiko
-            client = paramiko.SSHClient()
-            kh = Path(config.KNOWN_HOSTS)
-            if kh.exists():
-                client.load_host_keys(str(kh))
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-            client.connect(hostname=host, port=22, username=user, password=password, timeout=8,
-                           banner_timeout=8, auth_timeout=8, allow_agent=False, look_for_keys=False)
-    except Exception as e:  # noqa: BLE001  (never the password)
-        name = type(e).__name__
-        res.reason = ("login refused" if "Authentication" in name else
-                      "unknown or changed SSH host key (let the probe read the router first)"
-                      if name in ("SSHException", "BadHostKeyException") else f"ssh to {host}: {name}")
+    client, res.reason = _connect(host, user, password, client_factory)
+    if client is None:
         return res
     in_cfg = False
     try:
@@ -145,6 +151,91 @@ def apply_set_lines(host: str, user: str, password: str, lines: list[str], comme
     finally:
         if in_cfg:
             try:                                         # leave nothing behind
+                sh.cmd("rollback 0", limit=10)
+                sh.cmd("exit configuration-mode", PROMPT_OP, limit=10)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        res.seconds = time.monotonic() - t0
+
+
+def factory_reset(host: str, user: str, password: str, *, mgmt_ip: str, hostname: str, save_backup,
+                  timeout: float = 30.0, client_factory=None, dry_run: bool = False) -> JunosApply:
+    """Factory default that keeps access (labdesk_app.factory_reset): back up, load factory-default, put the
+    login / SSH / management lines back, commit check, commit.  ``save_backup(text) -> path`` must succeed first.
+    Transcripts never hold the kept lines (they carry password hashes): only their count."""
+    from . import factory_reset as FR
+    t0 = time.monotonic()
+    res = JunosApply(False)
+    client, res.reason = _connect(host, user, password, client_factory)
+    if client is None:
+        return res
+    in_cfg = False
+    try:
+        sh = _Shell(client.invoke_shell(width=250, height=10000), timeout)
+        sh.read_until(PROMPT_OP, 15)
+        sh.cmd("set cli screen-length 0", PROMPT_OP)
+        current = sh.cmd("show configuration | display set | no-more", PROMPT_OP, limit=timeout * 2)
+        if _ERR.search(current) or "set system" not in current:
+            res.reason = "could not read the current configuration - nothing was changed"
+            return res
+        try:
+            path = save_backup(current)
+        except Exception as e:  # noqa: BLE001
+            res.reason = f"backup failed ({e}) - nothing was changed"
+            return res
+        res.transcript.append(f"backup saved: {path}")
+        keep, mgmt_if, problems = FR.junos_keep_access(current, mgmt_ip, hostname, user)
+        if problems:
+            res.reason = "not reset: " + "; ".join(problems)
+            return res
+        bad = [x for x in keep if not FR.keep_line_ok(x)]
+        if bad:
+            res.reason = f"not reset: {len(bad)} kept line(s) are not plain set statements"
+            return res
+        out = sh.cmd("configure exclusive")
+        in_cfg = True
+        if _ERR.search(out) or "locked" in out.lower():
+            res.reason = "the configuration is locked by another user"
+            return res
+        out = sh.cmd("load factory-default", limit=timeout)
+        res.transcript.append("load factory-default\n" + out)
+        if _ERR.search(out):
+            res.reason = "load factory-default failed: " + (out.strip().splitlines()[-1] if out.strip() else "error")
+            return res
+        sh.cmd(f"delete interfaces {mgmt_if}")            # the factory default may put DHCP on it
+        for x in keep:
+            out = sh.cmd(x)
+            if _ERR.search(out):
+                res.reason = "Junos refused a kept line (" + x.split(" ")[1] + " " + x.split(" ")[2] + "): " + \
+                             (out.strip().splitlines()[-1] if out.strip() else "error")
+                return res
+        res.transcript.append(f"{len(keep)} kept line(s) set (login, SSH, {mgmt_if})")
+        out = sh.cmd("commit check", limit=timeout * 2)
+        res.transcript.append("commit check\n" + out)
+        if _ERR.search(out) or "succeeds" not in out:
+            res.reason = "commit check failed: " + (out.strip().splitlines()[-1] if out.strip() else "no answer")
+            return res
+        if dry_run:
+            res.ok, res.reason = True, "commit check passed (dry run, rolled back)"
+            return res
+        out = sh.cmd('commit comment "LabDesk factory reset (access kept)" and-quit', PROMPT_OP, limit=timeout * 3)
+        res.transcript.append("commit and-quit\n" + out)
+        if "commit complete" not in out:
+            res.reason = "commit failed: " + (out.strip().splitlines()[-1] if out.strip() else "no answer")
+            return res
+        in_cfg = False
+        res.ok, res.reason = True, f"factory default committed; kept {len(keep)} access line(s); backup {path}"
+        return res
+    except Exception as e:  # noqa: BLE001
+        res.reason = f"{type(e).__name__}: {e}"
+        return res
+    finally:
+        if in_cfg:
+            try:
                 sh.cmd("rollback 0", limit=10)
                 sh.cmd("exit configuration-mode", PROMPT_OP, limit=10)
             except Exception:  # noqa: BLE001
