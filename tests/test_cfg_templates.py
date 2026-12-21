@@ -727,7 +727,8 @@ def test_dialog_live_refresh_fills_in_routers_read_later():
     state = {"data": (blank, wires, set())}
     calls = []
     dlg = TemplateDialog(blank, wires, start="p2p", refresh=lambda: calls.append(1) or state["data"])
-    assert dlg._poll.isActive() and "0 of 5 routers read" in dlg.live.text()
+    assert dlg._poll.isActive() and dlg._poll.interval() == 3000 and "0 of 5 routers read" in dlg.live.text()
+    assert "next read in" in dlg.live.text() and dlg.refresh_box.currentData() == 3
     assert all("(not read yet)" in dlg.rlist.item(i).text() for i in range(dlg.rlist.count()))
     items = {dlg.rlist.item(i).data(Qt.UserRole): dlg.rlist.item(i) for i in range(dlg.rlist.count())}
     items["r1"].setCheckState(Qt.Checked)
@@ -748,8 +749,35 @@ def test_dialog_live_refresh_fills_in_routers_read_later():
     state["data"] = (full2, wires, set())
     dlg._tick()
     assert dlg.preview.widget(0).toPlainText().endswith("! my note")
-    static = TemplateDialog(full, wires, start="p2p")                 # no refresh given: no timer
-    assert not static._poll.isActive() and "Live" not in static.live.text()
+    dlg.refresh_box.setCurrentIndex(dlg.refresh_box.findData(0))      # Off
+    assert not dlg._poll.isActive() and "auto-refresh off" in dlg.live.text()
+    state["data"] = (blank, wires, set())
+    dlg._tick(force=True)                                             # Refresh now still works
+    assert "0 of 5 routers read" in dlg.live.text()
+    dlg.refresh_box.setCurrentIndex(dlg.refresh_box.findData(10))
+    assert dlg._poll.isActive() and dlg._poll.interval() == 10000
+    static = TemplateDialog(full, wires, start="p2p")                 # no refresh given: no timer, no controls
+    assert not static._poll.isActive() and "next read" not in static.live.text()
+    assert static.refresh_box.isHidden() and static.refresh_now.isHidden()
     for d in (dlg, static):
+        d.deleteLater()
+    app.processEvents()
+
+
+def test_dialog_refresh_interval_is_remembered():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui.template_dialog import REFRESH_KEY, TemplateDialog
+    app = QApplication.instance() or QApplication([])
+    store = {}
+    settings = NS(value=lambda k, d=None: store.get(k, d), setValue=lambda k, v: store.__setitem__(k, v))
+    routers, wires = lab()
+    d1 = TemplateDialog(routers, wires, settings=settings, refresh=lambda: (routers, wires, set()))
+    d1.refresh_box.setCurrentIndex(d1.refresh_box.findData(5))
+    assert store[REFRESH_KEY] == 5
+    d2 = TemplateDialog(routers, wires, settings=settings, refresh=lambda: (routers, wires, set()))
+    assert d2.refresh_box.currentData() == 5 and d2._poll.interval() == 5000
+    for d in (d1, d2):
         d.deleteLater()
     app.processEvents()

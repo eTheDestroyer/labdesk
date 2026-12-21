@@ -4,17 +4,21 @@ the final lines; the main window confirms and applies in the background."""
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QSplitter,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
+                               QSplitter,
                                QTabBar, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import cfg_templates as CT
 from .dialogs import LabDeskDialog, error
 
 SETTINGS_KEY = "templates/last"
+REFRESH_KEY = "templates/refresh_s"
+REFRESH_CHOICES = (0, 1, 3, 5, 10)               # seconds; 0 = off
 
 
 class TemplateDialog(LabDeskDialog):
@@ -53,6 +57,18 @@ class TemplateDialog(LabDeskDialog):
             self.rlist.addItem(self._router_item(r))
         self.rlist.itemChanged.connect(self._ticked)
         gl.addWidget(self.rlist)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Auto-refresh"))
+        self.refresh_box = QComboBox()
+        for sec in REFRESH_CHOICES:
+            self.refresh_box.addItem("Off" if sec == 0 else f"every {sec} s", sec)
+        self.refresh_box.setToolTip("How often the window re-reads what LabDesk's probe knows about the routers")
+        row.addWidget(self.refresh_box)
+        self.refresh_now = QPushButton("Refresh now")
+        self.refresh_now.setToolTip("Re-read the routers now")
+        row.addWidget(self.refresh_now)
+        row.addStretch(1)
+        gl.addLayout(row)
         self.live = QLabel()
         self.live.setObjectName("muted")
         gl.addWidget(self.live)
@@ -98,10 +114,21 @@ class TemplateDialog(LabDeskDialog):
         # live: re-read the probe's facts while the window is open (a router read after opening fills in)
         self._refresh = refresh
         self._sig = self._signature(routers, wires, self.opened)
-        self._poll = QTimer(self, interval=max(500, refresh_ms), timeout=self._tick)
-        if refresh is not None:
-            self._poll.start()
-        self._live_text()
+        self._changed_at = datetime.now()
+        self._poll = QTimer(self, timeout=self._tick)
+        self._clock = QTimer(self, interval=1000, timeout=self._live_text)    # the countdown
+        sec = refresh_ms // 1000
+        if self.settings is not None:
+            try:
+                sec = int(self.settings.value(REFRESH_KEY, sec))
+            except (TypeError, ValueError):
+                pass
+        self.refresh_box.setCurrentIndex(max(0, self.refresh_box.findData(sec if sec in REFRESH_CHOICES else 3)))
+        self.refresh_box.currentIndexChanged.connect(self._set_interval)
+        self.refresh_now.clicked.connect(lambda: self._tick(force=True))
+        for w in (self.refresh_box, self.refresh_now):
+            w.setVisible(refresh is not None)
+        self._set_interval()
 
     # ------------------------------------------------------------------ live refresh
     @staticmethod
@@ -122,14 +149,32 @@ class TemplateDialog(LabDeskDialog):
                        tuple((i.name, i.ip, i.plen, i.up) for i in r.ifaces)) for r in routers),
                 tuple((w.a, w.a_if, w.b, w.b_if) for w in wires), tuple(sorted(opened)))
 
+    def _set_interval(self, *_a) -> None:
+        sec = self.refresh_box.currentData() or 0
+        if self.settings is not None and self._refresh is not None:
+            self.settings.setValue(REFRESH_KEY, sec)
+        if self._refresh is not None and sec:
+            self._poll.start(sec * 1000)
+            self._clock.start()
+        else:
+            self._poll.stop()
+            self._clock.stop()
+        self._live_text()
+
     def _live_text(self) -> None:
         read = sum(1 for r in self.routers if r.ifaces)
-        self.live.setText((f"Live: re-read every {self._poll.interval() // 1000} s · " if self._refresh else "")
-                          + f"{read} of {len(self.routers)} routers read")
+        parts = [f"{read} of {len(self.routers)} routers read"]
+        if self._refresh is not None:
+            if self._poll.isActive():
+                parts.append(f"next read in {max(0, self._poll.remainingTime()) // 1000 + 1} s")
+            else:
+                parts.append("auto-refresh off")
+            parts.append(f"last change {self._changed_at:%H:%M:%S}")
+        self.live.setText(" · ".join(parts))
 
-    def _tick(self) -> None:
+    def _tick(self, force: bool = False) -> None:
         w = self.focusWidget()
-        if isinstance(w, QPlainTextEdit) and not w.isReadOnly():
+        if not force and isinstance(w, QPlainTextEdit) and not w.isReadOnly():
             return                                  # the user is typing in a preview: try again next tick
         try:
             routers, wires, opened = self._refresh()
@@ -141,6 +186,7 @@ class TemplateDialog(LabDeskDialog):
         if sig == self._sig:
             return
         self._sig = sig
+        self._changed_at = datetime.now()
         self.reload(routers, wires, opened)
 
     def reload(self, routers: list, wires: list, opened: set | None = None) -> None:
@@ -313,6 +359,7 @@ class TemplateDialog(LabDeskDialog):
         for p in self.result_.plans:
             ed = QPlainTextEdit()
             ed.setFont(mono)
+            ed.setLineWrapMode(QPlainTextEdit.NoWrap)       # one line on screen = one line sent
             ed.setProperty("plan_key", p.key)
             ed.setPlainText(self._edited.get(p.key) if (not undo and p.key in self._edited)
                             else "\n".join(p.undo if undo else p.lines))
