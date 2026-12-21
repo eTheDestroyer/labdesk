@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""ld-net: the one root helper of LabDesk's cross-PC cables (sudoers allows only this file, see install.sh).
+
+    ld-net up <vni>     VXLAN device ldvx<vni> (id <vni>, local/remote from /etc/labdesk-agent/net.json, UDP 4789
+                        over the underlay device, MTU 1230 for Tailscale's 1280) put into the bridge of the libvirt
+                        network labdesk-x<vni>, which must already exist
+    ld-net down <vni>   remove ldvx<vni>
+    ld-net status       the ldvx devices and their bridges
+
+No address, device or bridge name comes from the command line: only the VNI (10000-19999).
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+
+NET_CONF = "/etc/labdesk-agent/net.json"
+VNI_MIN, VNI_MAX = 10000, 19999
+PORT = 4789
+
+
+class NetError(Exception):
+    pass
+
+
+def load(path: str = NET_CONF) -> dict:
+    with open(path, encoding="utf-8") as f:
+        c = json.load(f)
+    for k in ("local_ip", "remote_ip"):
+        ipaddress.IPv4Address(c[k])                       # raises on anything that is not an address
+    dev = c.get("underlay_dev", "tailscale0")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,15}", dev):
+        raise NetError("bad underlay_dev")
+    mtu = int(c.get("mtu", 1230))
+    if not 576 <= mtu <= 9000:
+        raise NetError("bad mtu")
+    return {"local_ip": c["local_ip"], "remote_ip": c["remote_ip"], "underlay_dev": dev, "mtu": mtu}
+
+
+def parse_vni(text: str) -> int:
+    if not re.fullmatch(r"\d{5}", text or "") or not VNI_MIN <= int(text) <= VNI_MAX:
+        raise NetError(f"vni must be {VNI_MIN}-{VNI_MAX}")
+    return int(text)
+
+
+def dev_name(vni: int) -> str:
+    return f"ldvx{vni}"
+
+
+def parse_bridge(net_info: str) -> str:
+    m = re.search(r"^Bridge:\s+(virbr\d+)\s*$", net_info, re.M)
+    if not m:
+        raise NetError("the libvirt network has no virbr bridge")
+    return m.group(1)
+
+
+def up_cmds(vni: int, conf: dict, bridge: str, exists: bool) -> list[list[str]]:
+    d = dev_name(vni)
+    cmds = [] if exists else [["ip", "link", "add", d, "type", "vxlan", "id", str(vni), "local", conf["local_ip"],
+                               "remote", conf["remote_ip"], "dstport", str(PORT), "dev", conf["underlay_dev"]]]
+    return cmds + [["ip", "link", "set", d, "mtu", str(conf["mtu"])],
+                   ["ip", "link", "set", d, "master", bridge],
+                   ["ip", "link", "set", d, "up"]]
+
+
+def sh(cmd: list[str]) -> str:
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        raise NetError(f"{' '.join(cmd[:3])}: {(r.stderr or r.stdout).strip().splitlines()[-1:] or r.returncode}")
+    return r.stdout
+
+
+def exists(dev: str) -> bool:
+    return subprocess.run(["ip", "link", "show", dev], capture_output=True).returncode == 0
+
+
+def main(argv: list[str]) -> int:
+    try:
+        if len(argv) == 1 and argv[0] == "status":
+            out = sh(["ip", "-br", "link", "show", "type", "vxlan"])
+            print("\n".join(x for x in out.splitlines() if x.startswith("ldvx")))
+            return 0
+        if len(argv) != 2 or argv[0] not in ("up", "down"):
+            raise NetError("usage: ld-net up|down <vni> | status")
+        vni = parse_vni(argv[1])
+        if argv[0] == "down":
+            if exists(dev_name(vni)):
+                sh(["ip", "link", "del", dev_name(vni)])
+            return 0
+        conf = load()
+        bridge = parse_bridge(sh(["virsh", "-c", "qemu:///system", "net-info", f"labdesk-x{vni}"]))
+        for c in up_cmds(vni, conf, bridge, exists(dev_name(vni))):
+            sh(c)
+        print(f"{dev_name(vni)} up in {bridge}")
+        return 0
+    except (NetError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        print(f"ld-net: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
