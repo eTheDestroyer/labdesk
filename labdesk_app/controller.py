@@ -1052,8 +1052,8 @@ class LabController:
                 continue
             wrong = CT.proprietary_in(lines) if vendor == "juniper" else CT.junos_in(lines)
             if wrong:                       # the other vendor's protocol / syntax: refused before anything is typed
-                slots.append((False, f"{label}: not sent - " + (CT.proprietary_text(wrong, label)
-                                                                if vendor == "juniper" else CT.junos_text(wrong, label))))
+                why = CT.proprietary_text(wrong, label) if vendor == "juniper" else CT.junos_text(wrong, label)
+                slots.append((False, f"{label}: not sent - {why}"))
                 tell(key, "failed", slots[-1][1].split(": ", 1)[1])
                 continue
             todo.append((len(slots), key, label, vendor, lines))

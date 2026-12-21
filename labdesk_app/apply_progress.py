@@ -1,7 +1,8 @@
 """Progress of a template Apply / Remove: one row per router with its own timer.
 
 The routers are configured at the same time (``parallel`` at once, each on its own console / SSH session); a
-router beyond that many waits for a free slot (``parallel=1``: one after another).  The apply loop (a worker thread) calls :meth:`ApplyProgress.update`;
+router beyond that many waits for a free slot (``parallel=1``: one after another).
+The apply loop (a worker thread) calls :meth:`ApplyProgress.update`;
 the window reads :meth:`ApplyProgress.rows` on a timer.  Estimates start from typical times (IOS: configure +
 write memory + re-read ~50 s; Junos: one commit ~25 s) and switch to the measured average once a router of the
 same vendor has finished.
