@@ -318,12 +318,13 @@ def udp_nic_xml(local_ip: str, lport: int, remote_ip: str, rport: int) -> str:
             f"</interface>\n")
 
 
-def attach_udp_nic(vm: str, local_ip: str, lport: int, remote_ip: str, rport: int) -> None:
+def attach_udp_nic(vm: str, local_ip: str, lport: int, remote_ip: str, rport: int) -> bool:
+    """Add the port to the VM's saved definition.  libvirt can't hot-plug UDP NICs, so a running VM gets it at its
+    next start: returns True when a restart is needed."""
     vm = validate.virsh_name(vm)
-    cmd = virsh("attach-device", vm, "/dev/stdin", "--config")
-    if domstate(vm) == "running":
-        cmd.append("--live")
-    run(cmd, timeout=30, input_text=udp_nic_xml(local_ip, lport, remote_ip, rport))
+    run(virsh("attach-device", vm, "/dev/stdin", "--config"), timeout=30,
+        input_text=udp_nic_xml(local_ip, lport, remote_ip, rport))
+    return domstate(vm) == "running"
 
 
 def guest_nic_name(kind: str, index: int) -> str:
