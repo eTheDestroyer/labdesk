@@ -14,6 +14,11 @@ JSON object on stdout.  Nothing here takes a path, a shell string, XML or an IP 
                                           controller (ld-net, the one root helper; remote IP from the config file)
     link_down  {vni}
     console    {vm}                       interactive serial console (ssh -t), exec of 'virsh console'
+  FRR routers in Docker (no KVM needed; config "frr"):
+    frr_create {name, hostname, links:[{port, lport, rport}]}   router ld-<x> + wire ld-<x>-wire: port N = tap geN,
+                                          frames <-> UDP lport (published on the Tailscale address) <-> controller:rport
+    frr_start / frr_stop / frr_delete / frr_state / frr_config {name}
+    frr_console {name}                    vtysh (ssh -t)
 
 Config: /etc/labdesk-agent/agent.json (root-owned): controller_ip, local_ip, pool, images {kind: base volume},
 max_vms, max_memory_mb.  Stdlib only.
@@ -43,9 +48,11 @@ class AgentError(Exception):
 def load_conf(path: str = CONF_PATH) -> dict:
     with open(path, encoding="utf-8") as f:
         c = json.load(f)
-    for k in ("controller_ip", "local_ip", "pool", "images"):
+    for k in ("controller_ip", "local_ip"):
         if k not in c:
             raise AgentError(f"agent config is missing {k}")
+    c.setdefault("pool", "default")
+    c.setdefault("images", {})
     return c
 
 
@@ -168,10 +175,15 @@ def do(req: dict, conf: dict) -> dict:
     a = req.get("action")
     if a == "info":
         m = meminfo()
-        vms = our_vms()
+        vms = our_vms() if conf.get("libvirt", True) else []
+        frr = conf.get("frr")
         return {"cpus": os.cpu_count(), "mem_total_mb": m.get("MemTotal", 0), "mem_avail_mb": m.get("MemAvailable", 0),
-                "kvm": os.path.exists("/dev/kvm"), "kinds": sorted(conf["images"]),
-                "vms": {v: domstate(v) for v in vms}, "max_vms": conf.get("max_vms", 2)}
+                "kvm": os.path.exists("/dev/kvm"), "kinds": sorted(conf["images"]) + (["frr"] if frr else []),
+                "vms": {v: domstate(v) for v in vms}, "max_vms": conf.get("max_vms", 2),
+                "routers": ({c: ctr_state(c) for c in our_ctrs()} if frr else {}),
+                "udp_ports": frr.get("udp_ports") if frr else None}
+    if isinstance(a, str) and a.startswith("frr_"):
+        return do_frr(a, req, conf)
     if a == "vm_create":
         vm, kind = vm_name(req.get("vm")), req.get("kind")
         if kind not in PROFILES:
@@ -240,6 +252,144 @@ def do(req: dict, conf: dict) -> dict:
         run(["sudo", "-n", LD_NET, "down", str(vni)], 30)
         return {"vni": vni}
     raise AgentError("unknown action")
+
+
+# ---------------------------------------------------------------- FRR routers in containers (no KVM needed)
+# ld-<x>        the router: official FRR image, its own network namespace, UDP ports published on the Tailscale
+#               address only, /etc/frr/daemons from the agent
+# ld-<x>-wire   companion sharing ld-<x>'s namespace: udp_bridge.py makes the taps ge0.. and moves frames <-> UDP
+
+FRR_DAEMONS = """zebra=yes
+bgpd=yes
+ospfd=yes
+ospf6d=no
+ripd=no
+ripngd=no
+isisd=no
+pimd=no
+ldpd=no
+nhrpd=no
+eigrpd=no
+babeld=no
+sharpd=no
+pbrd=no
+bfdd=yes
+fabricd=no
+vrrpd=no
+pathd=no
+staticd=yes
+vtysh_enable=yes
+zebra_options="  -A 127.0.0.1 -s 90000000"
+bgpd_options="   -A 127.0.0.1"
+ospfd_options="  -A 127.0.0.1"
+staticd_options="-A 127.0.0.1"
+bfdd_options="   -A 127.0.0.1"
+"""
+BRIDGE_IN = "/opt/labdesk-agent/udp_bridge.py"
+
+
+def docker(*args: str) -> list[str]:
+    return ["docker", *args]
+
+
+def wire_name(ctr: str) -> str:
+    return f"{ctr}-wire"
+
+
+def our_ctrs() -> list[str]:
+    out = run(docker("ps", "-a", "--format", "{{.Names}}", "--filter", "label=labdesk=router"), 20)
+    return [c for c in out.split() if VM_RX.match(c)]
+
+
+def ctr_state(ctr: str) -> str:
+    try:
+        return run(docker("inspect", "-f", "{{.State.Status}}", ctr), 15).strip() or "unknown"
+    except AgentError:
+        return "missing"
+
+
+def frr_links(req: dict, conf: dict) -> list[tuple[int, int, int]]:
+    """[(port, local udp port, remote udp port)] - remote address is always the controller."""
+    lo, hi = conf["frr"]["udp_ports"]
+    links = req.get("links")
+    if not isinstance(links, list) or not 1 <= len(links) <= MAX_NICS:
+        raise AgentError(f"links: 1-{MAX_NICS} entries")
+    out, seen = [], set()
+    for l in links:
+        if not isinstance(l, dict):
+            raise AgentError("each link is an object")
+        port = int_in(l.get("port"), 0, MAX_NICS - 1, "port")
+        lport = int_in(l.get("lport"), lo, hi, "lport")
+        rport = int_in(l.get("rport"), 1024, 65535, "rport")
+        if port in seen or lport in {x[1] for x in out}:
+            raise AgentError("duplicate port")
+        seen.add(port)
+        out.append((port, lport, rport))
+    return out
+
+
+def build_frr_create(conf: dict, ctr: str, hostname: str, links) -> list[str]:
+    cmd = docker("create", "--name", ctr, "--hostname", hostname, "--label", "labdesk=router",
+                 "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "--cap-add", "SYS_ADMIN",
+                 "--restart", "no", "--memory", "512m")
+    for _port, lport, _r in links:
+        cmd += ["-p", f"{conf['local_ip']}:{lport}:{lport}/udp"]
+    return cmd + [conf["frr"]["image"]]
+
+
+def build_wire_create(conf: dict, ctr: str, links) -> list[str]:
+    args = [f"ge{port}:{lport}:{conf['controller_ip']}:{rport}" for port, lport, rport in links]
+    return docker("create", "--name", wire_name(ctr), "--label", "labdesk=wire", "--network", f"container:{ctr}",
+                  "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "--restart", "no", "--memory", "64m",
+                  "-v", f"{BRIDGE_IN}:/udp_bridge.py:ro", conf["frr"]["wire_image"], "python3", "/udp_bridge.py",
+                  *args)
+
+
+def do_frr(a: str, req: dict, conf: dict) -> dict:
+    if not conf.get("frr"):
+        raise AgentError("FRR routers are not enabled on this PC")
+    ctr = vm_name(req.get("name"))
+    st = ctr_state(ctr)
+    if a == "frr_create":
+        hostname = req.get("hostname")
+        if not isinstance(hostname, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,30}", hostname):
+            raise AgentError("hostname: letters, digits, '-'")
+        links = frr_links(req, conf)
+        if st != "missing":
+            raise AgentError(f"{ctr} already exists on this PC")
+        if len(our_ctrs()) >= int(conf["frr"].get("max_routers", 4)):
+            raise AgentError("this PC already runs its maximum number of LabDesk routers")
+        run(build_frr_create(conf, ctr, hostname, links), 120)
+        tmp = f"/tmp/labdesk-agent-daemons-{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(FRR_DAEMONS)
+            run(docker("cp", tmp, f"{ctr}:/etc/frr/daemons"), 30)
+        finally:
+            os.unlink(tmp)
+        run(build_wire_create(conf, ctr, links), 60)
+        run(docker("start", ctr), 60)
+        run(docker("start", wire_name(ctr)), 60)
+        return {"name": ctr, "state": ctr_state(ctr), "ports": [f"ge{p}" for p, _l, _r in links]}
+    if st == "missing":
+        raise AgentError(f"{ctr} does not exist on this PC")
+    if a == "frr_start":
+        run(docker("start", ctr), 60)
+        run(docker("restart", wire_name(ctr)), 60)   # the wire must re-join the router's (new) namespace
+    elif a == "frr_stop":
+        run(docker("stop", "-t", "5", wire_name(ctr)), 30)
+        run(docker("stop", "-t", "10", ctr), 30)
+    elif a == "frr_delete":
+        run(docker("rm", "-f", wire_name(ctr)), 30)
+        run(docker("rm", "-f", ctr), 30)
+        return {"name": ctr, "state": "missing"}
+    elif a == "frr_console":
+        os.execvp("docker", docker("exec", "-it", ctr, "vtysh"))
+    elif a == "frr_config":                         # read-only: the running config, for LabDesk's hover / probe
+        return {"name": ctr, "text": run(docker("exec", ctr, "vtysh", "-c", "show running-config"), 30)}
+    elif a != "frr_state":
+        raise AgentError("unknown action")
+    return {"name": ctr, "state": ctr_state(ctr), "wire": ctr_state(wire_name(ctr))}
 
 
 def main() -> int:

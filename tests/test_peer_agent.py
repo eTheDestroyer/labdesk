@@ -238,3 +238,117 @@ def test_local_net_and_vni():
     with pytest.raises(P.PeerError, match="not installed"):
         P.local_net("up", 10001, runner=lambda *a, **k: NS(returncode=1, stdout="",
                                                              stderr="sudo: a password is required"))
+
+
+# ------------------------------------------------------------------ FRR routers in Docker (no KVM)
+
+B = load("udp_bridge", "udp_bridge.py")
+FCONF = {**CONF, "libvirt": False, "frr": {"image": "quay.io/frrouting/frr:10.2.1", "wire_image": "python:3.13-alpine",
+                                          "udp_ports": [20000, 20099], "max_routers": 2}}
+
+
+class FakeDocker:
+    def __init__(self, ctrs=None):
+        self.ctrs, self.cmds = dict(ctrs or {}), []
+
+    def run(self, cmd, timeout=120, input_text=None):
+        self.cmds.append(cmd)
+        if cmd[0] != "docker":
+            return ""
+        if cmd[1] == "ps":
+            return "\n".join(c for c in self.ctrs if not c.endswith("-wire")) + "\n"
+        if cmd[1] == "inspect":
+            if cmd[-1] not in self.ctrs:
+                raise A.AgentError("No such object")
+            return self.ctrs[cmd[-1]] + "\n"
+        if cmd[1] == "create":
+            self.ctrs[cmd[cmd.index("--name") + 1]] = "created"
+        if cmd[1] == "start":
+            self.ctrs[cmd[2]] = "running"
+        if cmd[1] == "rm":
+            self.ctrs.pop(cmd[-1], None)
+        return ""
+
+
+@pytest.fixture
+def dock(monkeypatch):
+    d = FakeDocker()
+    monkeypatch.setattr(A, "run", d.run)
+    monkeypatch.setattr(A, "meminfo", lambda: {"MemTotal": 15000, "MemAvailable": 8000})
+    return d
+
+
+def test_frr_create_publishes_on_tailscale_only_and_wires_to_controller(dock):
+    r = A.do({"action": "frr_create", "name": "ld-r7", "hostname": "R7",
+              "links": [{"port": 0, "lport": 20001, "rport": 4789}]}, FCONF)
+    assert r["state"] == "running" and r["ports"] == ["ge0"]
+    create = next(c for c in dock.cmds if c[:2] == ["docker", "create"] and "ld-r7" in c and "--hostname" in c)
+    assert "100.64.0.2:20001:20001/udp" in create and "--privileged" not in create
+    assert create[-1] == "quay.io/frrouting/frr:10.2.1"
+    wire = next(c for c in dock.cmds if c[:2] == ["docker", "create"] and "ld-r7-wire" in c)
+    assert "container:ld-r7" in wire and wire[-1] == "ge0:20001:100.64.0.1:4789"
+    assert ["docker", "cp"] == next(c for c in dock.cmds if c[1] == "cp")[:2]
+    assert A.do({"action": "info"}, FCONF)["routers"] == {"ld-r7": "running"}
+
+
+@pytest.mark.parametrize("links,msg", [
+    ([{"port": 0, "lport": 30000, "rport": 4789}], "lport"),       # outside the agent's UDP range
+    ([{"port": 9, "lport": 20001, "rport": 4789}], "port"),
+    ([{"port": 0, "lport": 20001, "rport": 4789}, {"port": 0, "lport": 20002, "rport": 4790}], "duplicate"),
+    ([], "links"),
+    ("ge0:1:2:3", "links"),
+])
+def test_frr_create_refuses_bad_links(dock, links, msg):
+    with pytest.raises(A.AgentError, match=msg):
+        A.do({"action": "frr_create", "name": "ld-r7", "hostname": "R7", "links": links}, FCONF)
+
+
+def test_frr_names_limits_and_disabled(dock):
+    good = [{"port": 0, "lport": 20001, "rport": 4789}]
+    with pytest.raises(A.AgentError):
+        A.do({"action": "frr_create", "name": "r7", "hostname": "R7", "links": good}, FCONF)
+    with pytest.raises(A.AgentError, match="hostname"):
+        A.do({"action": "frr_create", "name": "ld-r7", "hostname": "R7; id", "links": good}, FCONF)
+    with pytest.raises(A.AgentError, match="not enabled"):
+        A.do({"action": "frr_state", "name": "ld-r7"}, {**FCONF, "frr": None})
+    dock.ctrs = {"ld-a": "running", "ld-b": "running"}
+    with pytest.raises(A.AgentError, match="maximum"):
+        A.do({"action": "frr_create", "name": "ld-r7", "hostname": "R7", "links": good}, FCONF)
+    with pytest.raises(A.AgentError, match="does not exist"):
+        A.do({"action": "frr_stop", "name": "ld-zz"}, FCONF)
+    A.do({"action": "frr_delete", "name": "ld-a"}, FCONF)
+    assert ["docker", "rm", "-f", "ld-a-wire"] in dock.cmds and "ld-a" not in dock.ctrs
+
+
+@pytest.mark.parametrize("arg", ["ge0:20001:100.64.0.1:4789", "ge7:65535:10.0.0.1:1024"])
+def test_bridge_args_ok(arg):
+    assert B.parse(arg)[0].startswith("ge")
+
+
+@pytest.mark.parametrize("arg", ["eth0:20001:100.64.0.1:4789", "ge0:80:100.64.0.1:4789", "ge0:20001:999.1.1.1:4789",
+                                 "ge0:20001:100.64.0.1", "ge0;id:1:2:3"])
+def test_bridge_args_refused(arg):
+    with pytest.raises(ValueError):
+        B.parse(arg)
+
+
+def test_udp_nic_xml():
+    from labdesk_app import kvm
+    x = kvm.udp_nic_xml("100.64.0.1", 4789, "100.64.0.2", 20001)
+    assert "type='udp'" in x and "address='100.64.0.2' port='20001'" in x and "address='100.64.0.1' port='4789'" in x
+    for bad in (("1.2.3", 4789, "100.64.0.2", 20001), ("100.64.0.1", 80, "100.64.0.2", 20001),
+                ("100.64.0.1", 4789, "x'/><evil", 20001)):
+        with pytest.raises(Exception):
+            kvm.udp_nic_xml(*bad)
+
+
+def test_client_creates_frr_through_the_agent(dock, monkeypatch, capsys):
+    monkeypatch.setattr(A, "load_conf", lambda: FCONF)
+
+    def fake_ssh(argv, **kw):
+        monkeypatch.setenv("SSH_ORIGINAL_COMMAND", argv[-1])
+        code = A.main()
+        return NS(stdout=capsys.readouterr().out, stderr="", returncode=code)
+    r = P.create_frr(P.Peer("MrGuinness", "100.64.0.2"), "R7", [(0, 20001, 4789)], runner=fake_ssh)
+    assert r["name"] == "ld-r7" and r["ports"] == ["ge0"]
+    assert P.frr_console_argv(P.Peer("M", "100.64.0.2"), "R7")[-1] == '{"action":"frr_console","name":"ld-r7"}'

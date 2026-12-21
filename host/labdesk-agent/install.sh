@@ -4,7 +4,8 @@
 #   PC that RUNS the remote VMs (MrGuinness desktop):
 #     sudo ./install.sh peer --controller-ip 100.64.0.1 --local-ip 100.64.0.2 \
 #                            --pubkey labdesk_ed25519.pub [--image ~/Downloads/vJunos-router-26.2R1.7.qcow2] \
-#                            [--pool default] [--max-vms 2]
+#                            [--pool default] [--max-vms 2] [--frr]
+#     --frr: FRR routers in Docker (no KVM / BIOS virtualisation needed), UDP 20000-20099 for their cables
 #   PC whose LabDesk CONTROLS the lab (MissGuinness laptop):
 #     sudo ./install.sh controller --peer-ip 100.64.0.2 --local-ip 100.64.0.1
 #   Either side:  sudo ./install.sh --uninstall
@@ -38,12 +39,13 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 ROLE="${1:-}"; shift || true
-CTRL="" PEER="" LOCAL="" PUBKEY="" IMAGE="" POOL=default MAXVMS=2
+CTRL="" PEER="" LOCAL="" PUBKEY="" IMAGE="" POOL=default MAXVMS=2 FRR=0
+FRR_IMAGE=quay.io/frrouting/frr:10.2.1 WIRE_IMAGE=python:3.13-alpine UDP_LO=20000 UDP_HI=20099
 while [ $# -gt 0 ]; do
   case "$1" in
     --controller-ip) CTRL="$2"; shift 2;; --peer-ip) PEER="$2"; shift 2;; --local-ip) LOCAL="$2"; shift 2;;
     --pubkey) PUBKEY="$2"; shift 2;; --image) IMAGE="$2"; shift 2;; --pool) POOL="$2"; shift 2;;
-    --max-vms) MAXVMS="$2"; shift 2;; *) die "unknown option $1";;
+    --max-vms) MAXVMS="$2"; shift 2;; --frr) FRR=1; shift;; *) die "unknown option $1";;
   esac
 done
 [[ "$ROLE" =~ ^(peer|controller)$ ]] || die "first argument: peer | controller | --uninstall"
@@ -66,15 +68,23 @@ if [ "$ROLE" = controller ]; then
 else
   [ -f "$PUBKEY" ] || die "--pubkey: the controller's public key file"
   grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' "$PUBKEY" || die "--pubkey must be one ssh-ed25519 public key"
-  command -v virsh >/dev/null && command -v virt-install >/dev/null || die "install libvirt + virtinst first"
+  LIBVIRT=false
+  if command -v virsh >/dev/null && command -v virt-install >/dev/null; then LIBVIRT=true
+  elif [ "$FRR" = 0 ]; then die "install libvirt + virtinst first (or use --frr for Docker routers)"; fi
+  if [ "$FRR" = 1 ]; then command -v docker >/dev/null || die "--frr needs Docker"; fi
   [ -x /usr/sbin/sshd ] || die "no SSH server: sudo apt install openssh-server, then run this again"
-  [ -e /dev/kvm ] || echo "WARNING: /dev/kvm is missing (virtualisation off in the BIOS?): VMs won't start until it is on."
+  [ -e /dev/kvm ] || echo "NOTE: /dev/kvm is missing (virtualisation off in the BIOS?): VMs can't start$([ "$FRR" = 1 ] && echo '; FRR routers still work')."
   install -m 0755 -o root -g root "$HERE/peer_agent.py" "$OPT/peer_agent.py"
+  install -m 0644 -o root -g root "$HERE/udp_bridge.py" "$OPT/udp_bridge.py"
   if ! id "$USER_A" >/dev/null 2>&1; then
     useradd --system --create-home --home-dir /var/lib/labdesk-agent --shell /bin/sh "$USER_A"
   fi
   passwd -l "$USER_A" >/dev/null
-  usermod -aG libvirt "$USER_A"
+  [ "$LIBVIRT" = true ] && usermod -aG libvirt "$USER_A"
+  if [ "$FRR" = 1 ]; then
+    usermod -aG docker "$USER_A"          # the forced command only runs the agent's fixed docker argv
+    docker pull -q "$FRR_IMAGE" >/dev/null && docker pull -q "$WIRE_IMAGE" >/dev/null
+  fi
   H=/var/lib/labdesk-agent
   install -d -m 0750 -o root -g "$USER_A" "$H/.ssh"          # the account can not change its own key
   printf 'restrict,pty,from="%s",command="%s/peer_agent.py" %s\n' "$CTRL" "$OPT" \
@@ -90,8 +100,11 @@ else
       virsh -c qemu:///system vol-upload --pool "$POOL" "$BASE" "$IMAGE"
     fi
   fi
-  printf '{"controller_ip": "%s", "local_ip": "%s", "pool": "%s", "images": {%s}, "max_vms": %s, "reserve_mb": 2048}\n' \
-    "$CTRL" "$LOCAL" "$POOL" "$([ -n "$BASE" ] && printf '"vjunos": "%s"' "$BASE")" "$MAXVMS" > "$ETC/agent.json"
+  FRRJ=null
+  [ "$FRR" = 1 ] && FRRJ="{\"image\": \"$FRR_IMAGE\", \"wire_image\": \"$WIRE_IMAGE\", \"udp_ports\": [$UDP_LO, $UDP_HI], \"max_routers\": 4}"
+  printf '{"controller_ip": "%s", "local_ip": "%s", "pool": "%s", "images": {%s}, "max_vms": %s, "reserve_mb": 2048, "libvirt": %s, "frr": %s}\n' \
+    "$CTRL" "$LOCAL" "$POOL" "$([ -n "$BASE" ] && printf '"vjunos": "%s"' "$BASE")" "$MAXVMS" "$LIBVIRT" "$FRRJ" > "$ETC/agent.json"
+  python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$ETC/agent.json" || die "agent.json is not valid JSON"
   chmod 0644 "$ETC/agent.json"
   echo "$USER_A ALL=(root) NOPASSWD: $OPT/ld-net" > "$SUDOERS.tmp"
   cat > "$SSHD" <<EOF
@@ -119,6 +132,8 @@ if ufw_on; then
   ufw allow in on tailscale0 from "$REMOTE" to any port 4789 proto udp comment 'labdesk-agent vxlan' >/dev/null
   [ "$ROLE" = peer ] && ufw allow in on tailscale0 from "$REMOTE" to any port 22 proto tcp \
     comment 'labdesk-agent ssh' >/dev/null
+  [ "$ROLE" = peer ] && [ "$FRR" = 1 ] && ufw allow in on tailscale0 from "$REMOTE" to any port "$UDP_LO:$UDP_HI" \
+    proto udp comment 'labdesk-agent wires' >/dev/null
   echo "ufw: opened UDP 4789$([ "$ROLE" = peer ] && echo ' and TCP 22') on tailscale0 for $REMOTE only"
 else
   echo "NOTE: ufw is not active here: if another firewall runs, allow UDP 4789$([ "$ROLE" = peer ] && \

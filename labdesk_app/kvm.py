@@ -305,6 +305,27 @@ def attach_nic(vm: str, network: str) -> None:
     run(build_attach_nic_cmd(vm, network, live=domstate(vm) == "running"), timeout=30)
 
 
+def udp_nic_xml(local_ip: str, lport: int, remote_ip: str, rport: int) -> str:
+    """A NIC whose frames QEMU sends as UDP datagrams to remote_ip:rport (a cable to another PC, peer.py)."""
+    import ipaddress
+    for ip in (local_ip, remote_ip):
+        ipaddress.IPv4Address(ip)
+    for port in (lport, rport):
+        if not isinstance(port, int) or not 1024 <= port <= 65535:
+            raise validate.ValidationError("bad UDP port")
+    return (f"<interface type='udp'>\n  <source address='{remote_ip}' port='{rport}'>\n"
+            f"    <local address='{local_ip}' port='{lport}'/>\n  </source>\n  <model type='virtio'/>\n"
+            f"</interface>\n")
+
+
+def attach_udp_nic(vm: str, local_ip: str, lport: int, remote_ip: str, rport: int) -> None:
+    vm = validate.virsh_name(vm)
+    cmd = virsh("attach-device", vm, "/dev/stdin", "--config")
+    if domstate(vm) == "running":
+        cmd.append("--live")
+    run(cmd, timeout=30, input_text=udp_nic_xml(local_ip, lport, remote_ip, rport))
+
+
 def guest_nic_name(kind: str, index: int) -> str:
     """Name inside the guest of NIC #index (0 = management)."""
     p = PROFILES[kind]

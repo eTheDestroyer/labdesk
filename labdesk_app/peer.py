@@ -119,5 +119,26 @@ def local_net(op: str, vni: int, runner=subprocess.run) -> None:
         raise PeerError(msg[-1] if msg else "ld-net failed")
 
 
+# ------------------------------------------------------------------ FRR routers on the peer (Docker, no KVM)
+
+def frr_links(cables: list[tuple[int, int, int]]) -> list[dict]:
+    """[(router port N -> geN, peer UDP port, this PC's UDP port)] -> the agent's links."""
+    out = []
+    for port, lport, rport in cables:
+        if not (0 <= port <= 7 and 1024 <= lport <= 65535 and 1024 <= rport <= 65535):
+            raise PeerError("bad cable ports")
+        out.append({"port": port, "lport": lport, "rport": rport})
+    return out
+
+
+def create_frr(peer: Peer, label: str, cables: list[tuple[int, int, int]], runner=subprocess.run) -> dict:
+    return call(peer, "frr_create", name=vm_name(label), hostname=re.sub(r"[^A-Za-z0-9-]", "-", label)[:31],
+                links=frr_links(cables), runner=runner)
+
+
+def frr_console_argv(peer: Peer, label: str) -> list[str]:
+    return ssh_argv(peer, {"action": "frr_console", "name": vm_name(label)}, tty=True)
+
+
 def installed_locally() -> bool:
     return Path(LD_NET).exists()
