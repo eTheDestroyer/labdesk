@@ -19,7 +19,7 @@ SETTINGS_KEY = "templates/last"
 
 class TemplateDialog(LabDeskDialog):
     def __init__(self, routers: list, wires: list, parent=None, *, settings=None, lab_id: str = "",
-                 opened: set | None = None, start: str = "bgp"):
+                 opened: set | None = None, start: str = "bgp", refresh=None, refresh_ms: int = 3000):
         super().__init__("Configuration templates", parent,
                          header=("document-edit", "Configuration templates",
                                  "Pick a protocol, tick the routers, fill the fields. Read the config of each "
@@ -50,14 +50,12 @@ class TemplateDialog(LabDeskDialog):
         gl = QVBoxLayout(g)
         self.rlist = QListWidget()
         for r in routers:
-            it = QListWidgetItem(f"{r.label}  ·  {'Cisco' if r.vendor == CT.CISCO else 'Juniper'}"
-                                 + ("" if r.ifaces else "  (not read yet)"))
-            it.setData(Qt.UserRole, r.key)
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Unchecked)
-            self.rlist.addItem(it)
+            self.rlist.addItem(self._router_item(r))
         self.rlist.itemChanged.connect(self._ticked)
         gl.addWidget(self.rlist)
+        self.live = QLabel()
+        self.live.setObjectName("muted")
+        gl.addWidget(self.live)
         lv.addWidget(g, 1)
         self.blurb = QLabel()
         self.blurb.setWordWrap(True)
@@ -96,6 +94,76 @@ class TemplateDialog(LabDeskDialog):
         self.tabs.currentChanged.connect(self._tab)
         self.tabs.setCurrentIndex(self.tab_ids.index(start) if start in self.tab_ids else 0)
         self._tab(self.tabs.currentIndex())
+
+        # live: re-read the probe's facts while the window is open (a router read after opening fills in)
+        self._refresh = refresh
+        self._sig = self._signature(routers, wires, self.opened)
+        self._poll = QTimer(self, interval=max(500, refresh_ms), timeout=self._tick)
+        if refresh is not None:
+            self._poll.start()
+        self._live_text()
+
+    # ------------------------------------------------------------------ live refresh
+    @staticmethod
+    def _router_text(r) -> str:
+        return (f"{r.label}  ·  {'Cisco' if r.vendor == CT.CISCO else 'Juniper'}"
+                + ("" if r.ifaces else "  (not read yet)"))
+
+    def _router_item(self, r) -> QListWidgetItem:
+        it = QListWidgetItem(self._router_text(r))
+        it.setData(Qt.UserRole, r.key)
+        it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+        it.setCheckState(Qt.Unchecked)
+        return it
+
+    @staticmethod
+    def _signature(routers, wires, opened) -> tuple:
+        return (tuple((r.key, r.label, r.vendor, r.loopback, r.bgp_as, r.igp, hash(r.config),
+                       tuple((i.name, i.ip, i.plen, i.up) for i in r.ifaces)) for r in routers),
+                tuple((w.a, w.a_if, w.b, w.b_if) for w in wires), tuple(sorted(opened)))
+
+    def _live_text(self) -> None:
+        read = sum(1 for r in self.routers if r.ifaces)
+        self.live.setText((f"Live: re-read every {self._poll.interval() // 1000} s · " if self._refresh else "")
+                          + f"{read} of {len(self.routers)} routers read")
+
+    def _tick(self) -> None:
+        w = self.focusWidget()
+        if isinstance(w, QPlainTextEdit) and not w.isReadOnly():
+            return                                  # the user is typing in a preview: try again next tick
+        try:
+            routers, wires, opened = self._refresh()
+        except Exception:  # noqa: BLE001  (a failed read keeps what the window shows)
+            return
+        if not routers:
+            return
+        sig = self._signature(routers, wires, opened)
+        if sig == self._sig:
+            return
+        self._sig = sig
+        self.reload(routers, wires, opened)
+
+    def reload(self, routers: list, wires: list, opened: set | None = None) -> None:
+        """New readings: update the router list (ticks kept), the choices and the preview (hand edits kept)."""
+        self._stash_edits()
+        self.routers, self.wires, self.opened = routers, wires, set(opened or ())
+        self.by = {r.key: r for r in routers}
+        self._building = True
+        items = {self.rlist.item(i).data(Qt.UserRole): self.rlist.item(i) for i in range(self.rlist.count())}
+        for k, it in items.items():
+            if k not in self.by:
+                self.rlist.takeItem(self.rlist.row(it))
+        for r in routers:
+            if r.key in items:
+                items[r.key].setText(self._router_text(r))
+            else:
+                self.rlist.addItem(self._router_item(r))
+        self.order = [k for k in self.order if k in self.by]
+        self._building = False
+        self._refresh_choices()
+        self._skip_stash = True                     # already stashed above
+        self._render()
+        self._live_text()
 
     # ------------------------------------------------------------------ state
     @property

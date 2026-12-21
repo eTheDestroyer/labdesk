@@ -2216,7 +2216,8 @@ class MainWindow(QMainWindow):
             self.notify("No Cisco / Juniper routers in this lab (or telemetry is off)", "info")
             return
         dlg = TemplateDialog(routers, wires, self, settings=self.settings, lab_id=self.view_data.lab_id,
-                             opened={k for k in opened}, start=start)
+                             opened={k for k in opened}, start=start,
+                             refresh=lambda: self.ctl.template_inputs(self.view_data))
         if dlg.exec() != QDialog.Accepted or not dlg.choice:
             return
         plans = [p for p in dlg.plans_out if p[3]]

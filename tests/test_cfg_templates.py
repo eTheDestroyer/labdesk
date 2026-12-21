@@ -713,3 +713,43 @@ def test_p2p_already_numbered_is_left_alone():
     r1.ifaces[0].ip, r2.ifaces[0].ip = "10.12.12.1", "10.12.12.2"
     res = render("p2p", {"routers": ["r1", "r2"], "desc": False, "up": False}, routers, wires)
     assert plan(res, "r1").lines == [] and "(already set)" in plan(res, "r1").notes[0]
+
+
+def test_dialog_live_refresh_fills_in_routers_read_later():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from labdesk_app.ui.template_dialog import TemplateDialog
+    app = QApplication.instance() or QApplication([])
+    full, wires = lab()
+    blank = [Router(r.key, r.label, r.vendor) for r in full]          # opened before the probe's first read
+    state = {"data": (blank, wires, set())}
+    calls = []
+    dlg = TemplateDialog(blank, wires, start="p2p", refresh=lambda: calls.append(1) or state["data"])
+    assert dlg._poll.isActive() and "0 of 5 routers read" in dlg.live.text()
+    assert all("(not read yet)" in dlg.rlist.item(i).text() for i in range(dlg.rlist.count()))
+    items = {dlg.rlist.item(i).data(Qt.UserRole): dlg.rlist.item(i) for i in range(dlg.rlist.count())}
+    items["r1"].setCheckState(Qt.Checked)
+    items["r2"].setCheckState(Qt.Checked)
+    dlg._render()
+    dlg._tick()                                                       # nothing new: nothing rebuilt
+    assert calls and dlg.rlist.count() == 5
+    state["data"] = (full, wires, {"r2"})
+    dlg._tick()
+    assert "5 of 5 routers read" in dlg.live.text()
+    assert not any("(not read yet)" in dlg.rlist.item(i).text() for i in range(dlg.rlist.count()))
+    assert dlg.order == ["r1", "r2"] and dlg.result_.ok
+    assert dlg.preview.tabText(1) == "R2 (console open)"
+    ed = dlg.preview.widget(0)
+    ed.setPlainText(ed.toPlainText() + "\n! my note")                 # a hand edit survives the next reading
+    full2, _ = lab()
+    full2[0].ifaces[0].ip = "10.0.12.5"
+    state["data"] = (full2, wires, set())
+    dlg._tick()
+    assert dlg.preview.widget(0).toPlainText().endswith("! my note")
+    static = TemplateDialog(full, wires, start="p2p")                 # no refresh given: no timer
+    assert not static._poll.isActive() and "Live" not in static.live.text()
+    for d in (dlg, static):
+        d.deleteLater()
+    app.processEvents()
