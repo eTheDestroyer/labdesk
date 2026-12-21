@@ -67,6 +67,8 @@ else
   [ -f "$PUBKEY" ] || die "--pubkey: the controller's public key file"
   grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' "$PUBKEY" || die "--pubkey must be one ssh-ed25519 public key"
   command -v virsh >/dev/null && command -v virt-install >/dev/null || die "install libvirt + virtinst first"
+  [ -x /usr/sbin/sshd ] || die "no SSH server: sudo apt install openssh-server, then run this again"
+  [ -e /dev/kvm ] || echo "WARNING: /dev/kvm is missing (virtualisation off in the BIOS?): VMs won't start until it is on."
   install -m 0755 -o root -g root "$HERE/peer_agent.py" "$OPT/peer_agent.py"
   if ! id "$USER_A" >/dev/null 2>&1; then
     useradd --system --create-home --home-dir /var/lib/labdesk-agent --shell /bin/sh "$USER_A"
