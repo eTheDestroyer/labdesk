@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 CONF_PATH = os.environ.get("LABDESK_AGENT_CONF", "/etc/labdesk-agent/agent.json")
 URI = "qemu:///system"
@@ -301,11 +302,15 @@ def our_ctrs() -> list[str]:
     return [c for c in out.split() if VM_RX.match(c)]
 
 
-def ctr_state(ctr: str) -> str:
+def ctr_state(ctr: str, label: str = "router") -> str:
+    """'missing', or the container's status - refused when the container is not one the agent made."""
     try:
-        return run(docker("inspect", "-f", "{{.State.Status}}", ctr), 15).strip() or "unknown"
+        out = run(docker("inspect", "-f", '{{.State.Status}} {{index .Config.Labels "labdesk"}}', ctr), 15).split()
     except AgentError:
         return "missing"
+    if len(out) < 2 or out[1] != label:
+        raise AgentError(f"{ctr} exists but was not created by LabDesk - not touching it")
+    return out[0]
 
 
 def frr_links(req: dict, conf: dict) -> list[tuple[int, int, int]]:
@@ -360,10 +365,11 @@ def do_frr(a: str, req: dict, conf: dict) -> dict:
         if len(our_ctrs()) >= int(conf["frr"].get("max_routers", 4)):
             raise AgentError("this PC already runs its maximum number of LabDesk routers")
         run(build_frr_create(conf, ctr, hostname, links), 120)
-        tmp = f"/tmp/labdesk-agent-daemons-{os.getpid()}"
+        fd, tmp = tempfile.mkstemp(prefix="labdesk-daemons-")      # private, unpredictable name
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(FRR_DAEMONS)
+            os.chmod(tmp, 0o644)
             run(docker("cp", tmp, f"{ctr}:/etc/frr/daemons"), 30)
         finally:
             os.unlink(tmp)
@@ -373,6 +379,7 @@ def do_frr(a: str, req: dict, conf: dict) -> dict:
         return {"name": ctr, "state": ctr_state(ctr), "ports": [f"ge{p}" for p, _l, _r in links]}
     if st == "missing":
         raise AgentError(f"{ctr} does not exist on this PC")
+    ctr_state(wire_name(ctr), "wire")                 # refuses a same-named container LabDesk did not make
     if a == "frr_start":
         run(docker("start", ctr), 60)
         run(docker("restart", wire_name(ctr)), 60)   # the wire must re-join the router's (new) namespace
@@ -389,7 +396,7 @@ def do_frr(a: str, req: dict, conf: dict) -> dict:
         return {"name": ctr, "text": run(docker("exec", ctr, "vtysh", "-c", "show running-config"), 30)}
     elif a != "frr_state":
         raise AgentError("unknown action")
-    return {"name": ctr, "state": ctr_state(ctr), "wire": ctr_state(wire_name(ctr))}
+    return {"name": ctr, "state": ctr_state(ctr), "wire": ctr_state(wire_name(ctr), "wire")}
 
 
 def main() -> int:

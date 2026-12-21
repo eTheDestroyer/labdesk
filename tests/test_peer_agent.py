@@ -249,7 +249,7 @@ FCONF = {**CONF, "libvirt": False, "frr": {"image": "quay.io/frrouting/frr:10.2.
 
 class FakeDocker:
     def __init__(self, ctrs=None):
-        self.ctrs, self.cmds = dict(ctrs or {}), []
+        self.ctrs, self.cmds, self.labels = dict(ctrs or {}), [], {}
 
     def run(self, cmd, timeout=120, input_text=None):
         self.cmds.append(cmd)
@@ -260,7 +260,8 @@ class FakeDocker:
         if cmd[1] == "inspect":
             if cmd[-1] not in self.ctrs:
                 raise A.AgentError("No such object")
-            return self.ctrs[cmd[-1]] + "\n"
+            label = self.labels.get(cmd[-1], "wire" if cmd[-1].endswith("-wire") else "router")
+            return f"{self.ctrs[cmd[-1]]} {label}\n"
         if cmd[1] == "create":
             self.ctrs[cmd[cmd.index("--name") + 1]] = "created"
         if cmd[1] == "start":
@@ -352,3 +353,14 @@ def test_client_creates_frr_through_the_agent(dock, monkeypatch, capsys):
     r = P.create_frr(P.Peer("MrGuinness", "100.64.0.2"), "R7", [(0, 20001, 4789)], runner=fake_ssh)
     assert r["name"] == "ld-r7" and r["ports"] == ["ge0"]
     assert P.frr_console_argv(P.Peer("M", "100.64.0.2"), "R7")[-1] == '{"action":"frr_console","name":"ld-r7"}'
+
+
+def test_frr_refuses_containers_labdesk_did_not_make(dock):
+    dock.ctrs = {"ld-db": "running", "ld-r7": "running", "ld-r7-wire": "running"}
+    dock.labels = {"ld-db": "<no value>", "ld-r7-wire": "<no value>"}
+    for action in ("frr_stop", "frr_delete", "frr_console", "frr_state"):
+        with pytest.raises(A.AgentError, match="not created by LabDesk"):
+            A.do({"action": action, "name": "ld-db"}, FCONF)
+    with pytest.raises(A.AgentError, match="not created by LabDesk"):
+        A.do({"action": "frr_delete", "name": "ld-r7"}, FCONF)            # its wire is someone else's
+    assert not any(c[1] == "rm" for c in dock.cmds)
