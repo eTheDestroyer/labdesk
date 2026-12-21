@@ -7,13 +7,13 @@ import json
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
                                QScrollArea, QSplitter,
                                QTabBar, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import cfg_templates as CT
+from . import theme as T
 from .dialogs import LabDeskDialog, error
 
 SETTINGS_KEY = "templates/last"
@@ -366,8 +366,7 @@ class TemplateDialog(LabDeskDialog):
         undo = self.show_undo.isChecked()
         cur = self.preview.currentIndex()
         self.preview.clear()
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.Monospace)
+        mono = T.mono()
         for p in self.result_.plans:
             ed = QPlainTextEdit()
             ed.setFont(mono)
@@ -388,8 +387,9 @@ class TemplateDialog(LabDeskDialog):
         for w in self.result_.warnings:
             html.append(f"<div style='color:#c88a00'>⚠ {_esc(w)}</div>")
         if self.result_.info:
-            html.append("<div><b>Cables</b></div>" + "".join(f"<div>• {_esc(x)}</div>" for x in self.result_.info))
-        for p in [] if self.result_.info else self.result_.plans:     # P2P: the cable list says it already
+            html.append(f"<div><b>{_esc(self.result_.info_title)}</b></div>" +
+                        "".join(f"<div>• {_esc(x)}</div>" for x in self.result_.info))
+        for p in [] if self.result_.info else self.result_.plans:     # P2P / Loopback: the list says it already
             if p.notes:
                 html.append(f"<div>• <b>{_esc(p.label)}</b>: {_esc('; '.join(p.notes))}</div>")
         self.msgs.setText("".join(html))

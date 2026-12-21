@@ -6,6 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # L1: the test run never reads or writes the user's ~/.config/LabDesk
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="labdesk-tests-")
+# ... nor ~/.local/share/labdesk (sent log, config backups)
+os.environ["XDG_DATA_HOME"] = tempfile.mkdtemp(prefix="labdesk-tests-data-")
 
 
 # LabDesk for Windows: tests of Linux-only machinery (pty / Konsole / askpass / file modes / bash helpers)

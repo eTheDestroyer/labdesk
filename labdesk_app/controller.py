@@ -1036,6 +1036,7 @@ class LabController:
                 if lines:
                     tell(key, "failed", "telemetry is off")
             return [(False, "telemetry is off: nothing applied")]
+        log = self.sent_log()
         for key, label, vendor, lines in plans:
             if not lines:
                 continue
@@ -1047,6 +1048,8 @@ class LabController:
                 tell(key, "failed", out[-1][1].split(": ", 1)[1])
                 continue
             tell(key, "sending")
+            what = comment.removeprefix("LabDesk ")
+            log.start(key, what[:1].upper() + what[1:], lines)
             try:
                 if vendor == "juniper":
                     r = self.telemetry.configure_junos(key, lines, comment=comment)
@@ -1054,12 +1057,36 @@ class LabController:
                     r = self.telemetry.configure(key, lines, save=True, enable_secret=cloud.LAB_ENABLE_SECRET)
                 out.append((r.ok, f"{label}: {r.text}"))
                 tell(key, "done" if r.ok else "failed", r.text)
+                log.finish(key, r.ok, r.text)
             except Exception as e:  # noqa: BLE001
                 out.append((False, f"{label}: {type(e).__name__}: {e}"))
                 tell(key, "failed", f"{type(e).__name__}: {e}")
+                log.finish(key, False, f"{type(e).__name__}: {e}")
         return out
 
+    def sent_log(self):
+        """The last block LabDesk sent to each router of the open lab (sent_log.py; the config peek shows it)."""
+        from .sent_log import SentLog
+        lab = getattr(self, "lab_id", None) or ""
+        cur = getattr(self, "_sent_log", None)
+        if cur is None or getattr(self, "_sent_log_lab", None) != lab:
+            cur = self._sent_log = SentLog(lab or "no-lab")
+            self._sent_log_lab = lab
+        return cur
+
     def factory_reset(self, key: str, label: str, vendor: str) -> str:
+        """``_factory_reset`` + a line in the sent log (no lines: the kept login lines stay out of it)."""
+        log = self.sent_log()
+        log.start(key, "Factory reset", [])
+        try:
+            text = self._factory_reset(key, label, vendor)
+        except Exception as e:
+            log.finish(key, False, str(e).removeprefix(f"{label}: "))
+            raise
+        log.finish(key, True, "config erased, login kept")
+        return text
+
+    def _factory_reset(self, key: str, label: str, vendor: str) -> str:
         """Erase a router's configuration but keep LabDesk's access (labdesk_app.factory_reset) - the user's
         action (the dialog made them type the name).  The current config is backed up first; any failure before
         the wipe leaves the router as it was."""

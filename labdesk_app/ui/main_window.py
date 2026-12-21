@@ -2477,8 +2477,12 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 status = ""
         what = "configuration" if vendor == "juniper" else "running-config"
+        try:
+            last = self.ctl.sent_log().last(nv.key)       # the block LabDesk sent last (template / reset)
+        except Exception:  # noqa: BLE001 - the peek never breaks on the record
+            last = None
         return ConfigPeekModel(nv.key, f"{nv.label} {what}", text,
-                               getattr(nt, "config_age_s", None) if nt is not None else None, status)
+                               getattr(nt, "config_age_s", None) if nt is not None else None, status, last)
 
     def _label(self, key):
         item = self.scene.nodes.get(key)

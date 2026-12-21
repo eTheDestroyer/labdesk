@@ -7,9 +7,15 @@ wheel while the pointer rests on that router (or on the peek itself), and hides 
 Content is the redacted running-config LabDesk last read (``NodeTelemetry.config_text``).  Hovering asks the
 telemetry engine for a fresh read when that copy is older than 30 s; the peek says "reading latest…" until the
 new copy arrives and then shows it in place (same scroll position).
+
+On top: the last block of commands LabDesk sent to that router (``sent_log.Sent``: template Apply / Undo, factory
+reset) with when and whether it went in.  The config below leaves out the lone ``!`` / blank separator lines, so
+the commands sit together.  When the canvas has no room for card + peek side by side, the peek gets narrower or
+slides the card over - it never covers the card.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
@@ -26,6 +32,7 @@ class ConfigPeekModel:
     text: str | None                 # None: never read
     age_s: float | None = None
     status: str = ""                 # 'fresh' | 'reading' | 'unavailable' (telemetry.want_config)
+    last: object = None              # sent_log.Sent: the last block LabDesk sent (None: nothing yet)
 
 
 def _age_words(age: float | None) -> str:
@@ -50,12 +57,43 @@ def status_line(m: ConfigPeekModel) -> str:
     return age
 
 
+def compact(lines: list[str]) -> list[str]:
+    """The config without the lone '!' and blank separator lines ('! Last configuration change ...' stays)."""
+    return [ln for ln in lines if ln.strip() not in ("", "!")]
+
+
+SENT_MAX = 14                        # lines of the sent block shown before '... N more'
+_STATE_WORDS = {"sending": "sending now…", "done": "went in", "failed": "failed"}
+
+
+def sent_rows(last, now: float | None = None) -> list[tuple[str, str]]:
+    """The 'last sent' block as (kind, text) rows: one 'sent_head', the lines, a 'gap'."""
+    if last is None:
+        return []
+    when = time.strftime("%H:%M", time.localtime(last.when)) if last.when else ""
+    age = (now if now is not None else time.time()) - last.when if last.when else None
+    day = "" if age is None or age < 20 * 3600 else time.strftime(" %d/%m", time.localtime(last.when))
+    head = f"LAST SENT · {last.what} · {when}{day} · {_STATE_WORDS.get(last.state, last.state)}"
+    rows = [("sent_head", head)]
+    if last.state == "failed" and last.text:
+        rows.append(("sent_err", last.text))
+    body = list(last.lines)
+    rows += [("sent", ln) for ln in body[:SENT_MAX]]
+    if len(body) > SENT_MAX:
+        rows.append(("sent_more", f"… {len(body) - SENT_MAX} more lines"))
+    if not body and last.text and last.state != "failed":
+        rows.append(("sent_more", last.text))
+    rows.append(("gap", ""))
+    return rows
+
+
 class ConfigPeek(QWidget):
     W = 500
     PAD = 12
     SH = 10                          # shadow margin
     GAP = 8                          # gap to the hover card
     MIN_H = 160
+    MIN_W = 320                      # narrower than this: slide the card over instead
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -66,6 +104,8 @@ class ConfigPeek(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.model: ConfigPeekModel | None = None
         self.lines: list[str] = []
+        self.kinds: list[str] = []   # per line: cfg | sent_head | sent | sent_err | sent_more | gap
+        self.n_cfg = 0               # config lines (the rest is the sent block)
         self.top = 0                 # first line shown
         self.hide()
 
@@ -92,12 +132,13 @@ class ConfigPeek(QWidget):
     def set_model(self, m: ConfigPeekModel) -> None:
         same = self.model is not None and self.model.key == m.key
         self.model = m
-        lines = (m.text or "").replace("\r", "").split("\n") if m.text else []
-        while lines and not lines[-1].strip():
-            lines.pop()
+        cfg = compact((m.text or "").replace("\r", "").split("\n")) if m.text else []
+        rows = sent_rows(m.last) + [("cfg", ln) for ln in cfg]
         if not same:
             self.top = 0
-        self.lines = lines
+        self.lines = [t for _k, t in rows]
+        self.kinds = [k for k, _t in rows]
+        self.n_cfg = len(cfg)
         self._clamp()
         self.update()
 
@@ -110,16 +151,35 @@ class ConfigPeek(QWidget):
         pw, ph = par.width(), par.height()
         want = self._head_h() + self._foot_h() + self.PAD + self._line_h() * max(6, len(self.lines))
         h = int(max(min(self.MIN_H, ph - 8), min(want, ph - 8)) + 2 * self.SH)   # the card fits; shadow may not
-        w = int(self.W + 2 * self.SH)
         cg = card.geometry()
-        right_x = cg.right() + 1 - card.SH + self.GAP - self.SH
-        left_x = cg.left() + card.SH - self.GAP - self.W - self.SH
-        if right_x + w <= pw + self.SH - 4:
-            x = right_x
-        elif left_x >= 4 - self.SH:
-            x = left_x
-        else:                                           # no room on either side: over the far side of the canvas
-            x = max(4 - self.SH, pw - w) if cg.center().x() < pw / 2 else 4 - self.SH
+        c_left, c_right = cg.left() + card.SH, cg.right() + 1 - card.SH        # the card without its shadow
+        cw = c_right - c_left
+        room_r = pw - 4 - c_right - self.GAP
+        room_l = c_left - self.GAP - 4
+        both = pw - 8 - cw - self.GAP                   # room when the card slides over
+        if room_r >= self.W:
+            vis, vx = self.W, c_right + self.GAP
+        elif room_l >= self.W:
+            vis, vx = self.W, c_left - self.GAP - self.W
+        elif both >= self.W or max(room_l, room_r) < self.MIN_W <= both:
+            vis = min(self.W, both)                     # slide the card so the two sit side by side
+            if (c_left + c_right) / 2 >= pw / 2:       # card on the right half: peek on its left
+                nl = max(c_left, 4 + vis + self.GAP)
+                vx = nl - self.GAP - vis
+            else:
+                nl = min(c_left, pw - 4 - vis - self.GAP - cw)
+                vx = nl + cw + self.GAP
+            if nl != c_left:
+                card.move(int(nl - card.SH), cg.top())
+                cg = card.geometry()
+        elif max(room_l, room_r) >= self.MIN_W:        # narrower, on the roomier side
+            vis = min(self.W, max(room_l, room_r))
+            vx = c_right + self.GAP if room_r >= room_l else c_left - self.GAP - vis
+        else:                                           # a tiny canvas: over the far side of it
+            vis = min(self.W, pw - 8)
+            vx = max(4, pw - 4 - vis) if cg.center().x() < pw / 2 else 4
+        w = int(vis + 2 * self.SH)
+        x = vx - self.SH
         y = max(4 - self.SH, min(cg.top(), ph - h + self.SH - 4))
         self.setGeometry(QRect(int(x), int(y), w, h))
         self._clamp()
@@ -141,6 +201,31 @@ class ConfigPeek(QWidget):
 
     def _clamp(self) -> None:
         self.top = max(0, min(self.top, len(self.lines) - self.visible_lines()))
+
+    # ------------------------------------------------------------------ painting
+    def _paint_sent(self, p: QPainter, tk, f: dict, fm: dict, kind: str, s: str, r: QRectF, first: bool) -> None:
+        """One row of the 'last sent' block: a tinted band (accent bar on the left) behind the commands."""
+        if kind == "gap":
+            return
+        tone = "down" if (kind == "sent_err" or (kind == "sent_head" and s.endswith("failed"))) else \
+            ("warn" if kind == "sent_head" and s.endswith("now…") else "ok")
+        col = QColor(T.status_text(tone, tk) if tone != "ok" else tk.accent_text)
+        band = QColor(col)
+        band.setAlphaF(0.10 if tk.dark else 0.07)
+        br = r.adjusted(-6, 0, 6, 0)
+        p.fillRect(br, band)
+        p.fillRect(QRectF(br.left(), br.top(), 2.5, br.height()), col)
+        if kind == "sent_head":
+            p.setFont(f["cap"])
+            p.setPen(col)
+            p.drawText(r.adjusted(4, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetricsF(f["cap"]).elidedText(s, Qt.ElideRight, r.width() - 4))
+            return
+        font = f["mono_b"] if kind == "sent" and s and not s[0].isspace() else f["mono"]
+        p.setFont(font if kind == "sent" else f["small"])
+        p.setPen(col if kind == "sent_err" else (tk.N(12) if kind == "sent" else tk.N(11)))
+        p.drawText(r.adjusted(4, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetricsF(p.font()).elidedText(s, Qt.ElideRight, r.width() - 4))
 
     # ------------------------------------------------------------------ painting
     def paintEvent(self, _ev):  # noqa: N802
@@ -193,9 +278,14 @@ class ConfigPeek(QWidget):
                    "No running-config read yet. LabDesk reads it once the router answers at the '#' prompt "
                    "(or with a saved enable secret).")
             p.drawText(QRectF(x0, y + 4, x1 - x0, 80), Qt.AlignLeft | Qt.TextWordWrap, msg)
-        for i, line in enumerate(self.lines[self.top:self.top + n_vis]):
+        kinds = self.kinds[self.top:self.top + n_vis]
+        for i, (line, kind) in enumerate(zip(self.lines[self.top:self.top + n_vis], kinds)):
             s = line.rstrip()
             strip = s.strip()
+            if kind != "cfg":
+                self._paint_sent(p, tk, f, fm, kind, s, QRectF(x0, y + i * lh, x1 - x0, lh),
+                                 first=(i == 0 or kinds[i - 1] in ("cfg", "gap")))
+                continue
             if strip.startswith("!"):
                 p.setFont(f["mono"])
                 p.setPen(tk.N(9))
@@ -216,6 +306,8 @@ class ConfigPeek(QWidget):
         if self.lines:
             last = min(len(self.lines), self.top + n_vis)
             where = f"lines {self.top + 1}–{last} of {len(self.lines)}"
+            if len(self.lines) > self.n_cfg and self.n_cfg:
+                where += f" · {self.n_cfg} config"
             hint = "mouse wheel scrolls" if len(self.lines) > n_vis else "whole config shown"
             p.drawText(QRectF(x0, fy, x1 - x0, self._foot_h()), Qt.AlignLeft | Qt.AlignVCenter, where)
             p.drawText(QRectF(x0, fy, x1 - x0, self._foot_h()), Qt.AlignRight | Qt.AlignVCenter, hint)

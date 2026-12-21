@@ -467,7 +467,7 @@ def test_dialog_new_tabs_router_picker_and_none():
     routers, wires = lab()
     dlg = TemplateDialog(routers, wires, start="static")
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == \
-        ["P2P", "BGP", "OSPF", "EIGRP", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
+        ["P2P", "Loopback", "BGP", "OSPF", "EIGRP", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
     for i in range(dlg.rlist.count()):
         if dlg.rlist.item(i).data(Qt.UserRole) in ("r1", "r2", "r3"):
             dlg.rlist.item(i).setCheckState(Qt.Checked)
@@ -795,3 +795,62 @@ def test_p2p_number_order_follows_the_cable():
     assert res.info == ["R5 Gi0/3 10.56.56.1 - R6 ge-0/0/0.0 10.56.56.2  (10.56.56.0/30)"]
     res = render("p2p", {"routers": ["r1", "r2", "r3"], "order": "high"}, routers, wires)
     assert [x.split("  ")[1] for x in res.info] == ["(10.21.21.0/30)", "(10.31.31.0/30)"]
+
+
+# ------------------------------------------------------------------------------------------ Loopback
+
+def test_loopback_address_patterns():
+    assert str(T.loopback_address(1)) == "1.1.1.1" and str(T.loopback_address(6)) == "6.6.6.6"
+    assert str(T.loopback_address(12, "10.255.255.n")) == "10.255.255.12"
+    assert str(T.loopback_address(5, "10.0.0.n")) == "10.0.0.5"
+    assert str(T.loopback_address(5, "base", "192.168.255.0/24")) == "192.168.255.5"
+    for n, pat, base in ((0, "n.n.n.n", ""), (224, "n.n.n.n", ""), (255, "10.0.0.n", ""), (6, "base", "10.9.9.0/29")):
+        with pytest.raises(ValueError):
+            T.loopback_address(n, pat, base)
+
+
+def test_loopback_cisco_and_juniper():
+    routers, wires = lab()
+    r4 = Router("r4", "R4", CISCO, [Iface("GigabitEthernet0/0", "Gi0/0", "10.45.45.1", 30)])
+    routers.append(r4)
+    routers[2].label = "R3"
+    routers[0].ifaces[2].ip = "11.11.11.11"                                # R1 Loopback0 has another address
+    routers[0].config = "interface Loopback0\n description old one\n ip address 11.11.11.11 255.255.255.255\n!\n"
+    res = render("loopback", {"routers": ["r1", "r2", "r4", "r6"]}, routers, [])   # no cables needed
+    assert res.ok, res.errors
+    assert res.info_title == "Loopbacks" and "R4 Lo0 4.4.4.4/32" in res.info
+    assert "R2 Lo0 2.2.2.2/32  (already set)" in res.info
+    p4 = plan(res, "r4")
+    assert p4.lines == ["interface Loopback0", " description R4 loopback", " ip address 4.4.4.4 255.255.255.255"]
+    assert p4.undo == ["no interface Loopback0"]                         # it did not exist: undo removes it
+    p1 = plan(res, "r1")
+    assert " ip address 1.1.1.1 255.255.255.255" in p1.lines
+    assert p1.undo == ["interface Loopback0", " description old one", " ip address 11.11.11.11 255.255.255.255"]
+    assert any("R1 Lo0 had 11.11.11.11/32" in w for w in res.warnings)
+    p2 = plan(res, "r2")
+    assert p2.lines == ["interface Loopback0", " description R2 loopback"]   # address already right
+    p6 = plan(res, "r6")
+    assert p6.lines == ['set interfaces lo0 unit 0 description "R6 loopback"', "set routing-options router-id 6.6.6.6"]
+    from labdesk_app.junos_config import check_line
+    assert all(check_line(x) == x for x in p6.lines + p6.undo)
+    assert T.junos_in(p1.lines + p4.lines) == [] and T.proprietary_in(p6.lines) == []
+
+
+def test_loopback_options_and_errors():
+    routers, wires = lab()
+    res = render("loopback", {"routers": ["r1", "r6"], "pattern": "10.255.255.n", "number": 1, "desc": False,
+                              "rid": False}, routers, wires)
+    assert plan(res, "r1").lines == ["interface Loopback1", " ip address 10.255.255.1 255.255.255.255"]
+    assert plan(res, "r6").lines == ["delete interfaces lo0 unit 0 family inet address 6.6.6.6/32",
+                                     "set interfaces lo0 unit 0 family inet address 10.255.255.6/32"]
+    assert any("Juniper routers use lo0 unit 0" in w for w in res.warnings)
+    keep = render("loopback", {"routers": ["r6"], "pattern": "10.0.0.n", "replace": False}, routers, wires)
+    assert keep.plans == [] and "left as it is" in keep.warnings[0]
+    routers[1].label = "PE-R1"                                            # two routers numbered 1
+    assert "would both get 1.1.1.1" in render("loopback", {"routers": ["r1", "r2"]}, routers, wires).errors[0]
+    routers[1].label = "Core"
+    assert "no number" in render("loopback", {"routers": ["r2"]}, routers, wires).errors[0]
+    bad = render("loopback", {"routers": ["r1"], "pattern": "base", "base": ""}, routers, wires)
+    assert "Base network" in bad.errors[0]
+    inside = render("loopback", {"routers": ["r1"], "pattern": "base", "base": "10.0.12.0/24"}, routers, wires)
+    assert "inside 10.0.12.0/30" in inside.errors[0]

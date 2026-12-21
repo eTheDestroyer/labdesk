@@ -116,6 +116,7 @@ class Result:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     info: list[str] = field(default_factory=list)          # plain lines shown above the per-router notes
+    info_title: str = "Cables"                               # the heading of that list
 
     @property
     def ok(self) -> bool:
@@ -218,6 +219,22 @@ TEMPLATES: dict[str, Template] = {
     ], blurb="One subnet per cable, from the numbers of the two routers it joins (R1-R2 = 10.12.12.0/30, "
              "R6-R5 = 10.65.65.0/30); each end gets one address. Only cables between the ticked routers. A second "
              "cable between the same two routers takes the next /30."),
+    "loopback": Template("loopback", "Loopback", [
+        Field("pattern", "Address", "choice", "n.n.n.n",
+              choices=(("n.n.n.n", "N.N.N.N - the router number 4 times (R1 = 1.1.1.1, R6 = 6.6.6.6)"),
+                       ("10.255.255.n", "10.255.255.N (R1 = 10.255.255.1)"),
+                       ("10.0.0.n", "10.0.0.N (R1 = 10.0.0.1)"),
+                       ("base", "Base network below + the router number"))),
+        Field("base", "Base network", "prefix", "192.168.255.0/24",
+              help="Only with 'Base network + the router number': R5 gets the 5th address of it."),
+        Field("number", "Loopback number (Cisco)", "int", 0, lo=0, hi=2147483647,
+              help="Cisco Loopback0, Loopback1, ... Junos keeps its loopback addresses on lo0 unit 0."),
+        Field("desc", "Describe it ('R1 loopback')", "bool", True),
+        Field("replace", "Replace an address already on that loopback", "bool", True,
+              help="Off: a router whose loopback already has another address is left as it is."),
+        Field("rid", "Juniper: make it the router-id (when none is set)", "bool", True),
+    ], blurb="A /32 loopback on each ticked router, from the number at the end of its name (R1 = 1.1.1.1). "
+             "Cables are not needed."),
     "bgp": Template("bgp", "BGP", [
         Field("asn", "AS number", "int", 65000, lo=1, hi=4294967295,
               help="iBGP: every router uses it. eBGP: the first router uses it, the next ones +1, +2, ..."),
@@ -309,8 +326,8 @@ TEMPLATES: dict[str, Template] = {
 }
 
 
-TEMPLATES = {k: TEMPLATES[k] for k in ("p2p", "bgp", "ospf", "eigrp", "vrrp", "hsrp", "dmvpn", "sla", "static",
-                                        "acl")}
+TEMPLATES = {k: TEMPLATES[k] for k in ("p2p", "loopback", "bgp", "ospf", "eigrp", "vrrp", "hsrp", "dmvpn", "sla",
+                                        "static", "acl")}
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -1176,8 +1193,127 @@ def _p2p(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
             res.warnings.append(f"{r.label}: no cable to another ticked router")
 
 
-_RENDER = {"p2p": _p2p, "bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla, "ospf": _ospf, "hsrp": _hsrp,
-           "static": _static, "acl": _acl, "eigrp": _eigrp}
+# --------------------------------------------------------------------------------------------- Loopback
+
+def loopback_address(n: int, pattern: str = "n.n.n.n", base: str = "") -> ipaddress.IPv4Address:
+    """Router number -> its loopback address.  ValueError when the number doesn't fit the pattern."""
+    if n < 1:
+        raise ValueError(f"number {n}: loopbacks start at router 1")
+    if pattern == "n.n.n.n":
+        if n > 223:
+            raise ValueError(f"{n}.{n}.{n}.{n} is not a usable host address")
+        return ipaddress.IPv4Address(f"{n}.{n}.{n}.{n}")
+    if pattern in ("10.255.255.n", "10.0.0.n"):
+        if n > 254:
+            raise ValueError(f"number {n} does not fit the last octet")
+        return ipaddress.IPv4Address(pattern[:-1] + str(n))
+    net = ipaddress.IPv4Network(base, strict=False)
+    if n >= net.num_addresses - (2 if net.prefixlen < 31 else 0):
+        raise ValueError(f"number {n} does not fit {net}")
+    return net.network_address + n
+
+
+def _loopback(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["loopback"].fields}
+    number = _int(params, f["number"], res.errors)
+    if number is None:
+        return
+    pattern = _choice(params, f["pattern"])
+    base = None
+    if pattern == "base":
+        base = _prefix(params, "base", "Base network", res.errors)
+        if base is None:
+            if not res.errors:
+                res.errors.append("Base network: give a network, e.g. 192.168.255.0/24")
+            return
+    desc, replace, rid = (bool(params.get(k, f[k].default)) for k in ("desc", "replace", "rid"))
+    nums = {r.key: router_number(r.label) for r in sel}
+    nonum = [r.label for r in sel if nums[r.key] is None]
+    if nonum:
+        res.errors.append(f"{', '.join(nonum)}: no number at the end of the name (Loopback uses R1, R2, ...)")
+        return
+    addr: dict[str, ipaddress.IPv4Address] = {}
+    for r in sel:
+        try:
+            addr[r.key] = loopback_address(nums[r.key], pattern, str(base) if base else "")
+        except ValueError as e:
+            res.errors.append(f"{r.label}: {e}")
+    owners: dict[ipaddress.IPv4Address, str] = {}
+    for r in sel:
+        a = addr.get(r.key)
+        if a is None:
+            continue
+        if a in owners:
+            res.errors.append(f"{r.label} and {owners[a]} would both get {a}")
+        owners[a] = r.label
+    if res.errors:
+        return
+    if number and any(r.vendor == JUNIPER for r in sel):
+        res.warnings.append(f"Loopback{number} is for Cisco; Juniper routers use lo0 unit 0")
+    res.info_title = "Loopbacks"
+    for r in sel:
+        ip = addr[r.key]
+        name = f"Loopback{number}" if r.vendor == CISCO else "lo0.0"
+        i = r.iface(name)
+        same = i is not None and i.ip == str(ip) and i.plen == 32
+        old = f"{i.ip}/{i.plen}" if i is not None and i.ip and not same else None
+        clash = [n for n in r.nets if ip in n and not (i is not None and i.net == n)]
+        if clash:
+            res.errors.append(f"{r.label}: {ip} is inside {clash[0]} already on {r.label}")
+            continue
+        if old and not replace:
+            res.warnings.append(f"{r.label} {_short(name)} already has {old}: left as it is")
+            continue
+        if old:
+            res.warnings.append(f"{r.label} {_short(name)} had {old}: it becomes {ip}/32")
+        res.info.append(f"{r.label} {_short(name)} {ip}/32" + ("  (already set)" if same else ""))
+        notes = [f"{_short(name)} {ip}/32" + (" (already set)" if same else "")]
+        lines: list[str] = []
+        undo: list[str] = []
+        label = f"{r.label} loopback"
+        if r.vendor == CISCO:
+            sec = f"interface {name}"
+            body = []
+            if desc and not _had(r, f"description {label}", sec):
+                body.append(f" description {label}")
+            if not same:
+                body.append(f" ip address {ip} 255.255.255.255")
+            if body:
+                lines = [sec] + body
+                if i is None:
+                    undo = [f"no {sec}"]
+                else:
+                    u = []
+                    if desc and not _had(r, f"description {label}", sec):
+                        old_d = re.search(rf"^{re.escape(sec)}\s*\n(?:[ !].*\n)*?\s*description (.+)$", r.config,
+                                          re.M)
+                        u.append(f" description {old_d.group(1)}" if old_d else " no description")
+                    if not same:
+                        u.append(f" ip address {i.ip} {_mask(i.plen)}" if old else " no ip address")
+                    undo = [sec] + u
+        else:
+            base_l = "set interfaces lo0 unit 0 family inet address"
+            if old:
+                lines.append(f"delete interfaces lo0 unit 0 family inet address {old}")
+            if not same:
+                lines.append(f"{base_l} {ip}/32")
+                undo.append(f"delete interfaces lo0 unit 0 family inet address {ip}/32")
+                if old:
+                    undo.append(f"{base_l} {old}")
+            if desc and not _junos_has(r, f'set interfaces lo0 unit 0 description "{label}"'):
+                lines.append(f'set interfaces lo0 unit 0 description "{label}"')
+                m = re.search(r"^set interfaces lo0 unit 0 description (.+)$", r.config, re.M)
+                undo.append(f"set interfaces lo0 unit 0 description {m.group(1)}" if m
+                            else "delete interfaces lo0 unit 0 description")
+            if rid and not _junos_has(r, "set routing-options router-id"):
+                lines.append(f"set routing-options router-id {ip}")
+                undo.append("delete routing-options router-id")
+                notes.append(f"router-id {ip}")
+        res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines, undo, notes))
+
+
+_RENDER = {"p2p": _p2p, "loopback": _loopback, "bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla,
+           "ospf": _ospf, "hsrp": _hsrp, "static": _static, "acl": _acl, "eigrp": _eigrp}
 
 
 def render(template_id: str, params: dict, routers: list[Router], wires: list[Wire]) -> Result:
