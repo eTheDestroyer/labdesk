@@ -658,7 +658,8 @@ def test_dialog_refuses_junos_lines_for_cisco_and_controller_refuses_too():
 # ---------------------------------------------------------------------------------------------- P2P
 
 def test_p2p_subnet_from_router_numbers():
-    assert str(T.p2p_subnet(1, 2)) == "10.12.12.0/30" and str(T.p2p_subnet(3, 2)) == "10.23.23.0/30"
+    assert str(T.p2p_subnet(1, 2)) == "10.12.12.0/30" and str(T.p2p_subnet(6, 5)) == "10.65.65.0/30"
+    assert T.p2p_digits(6, 5) == (6, 5) and T.p2p_digits(6, 5, "low") == (5, 6) and T.p2p_digits(1, 2, "high") == (2, 1)
     assert str(T.p2p_subnet(5, 6, first=172, pattern="0.xy")) == "172.0.56.0/30"
     assert str(T.p2p_subnet(1, 2, plen=31, index=1)) == "10.12.12.2/31"
     assert str(T.p2p_subnet(1, 2, index=2)) == "10.12.12.8/30"
@@ -690,7 +691,7 @@ def test_p2p_renumbers_cables_cisco_and_juniper():
 
 def test_p2p_options_and_errors():
     routers, wires = lab()
-    res = render("p2p", {"routers": ["r1", "r2"], "low_first": False, "plen": "31", "desc": False, "up": False},
+    res = render("p2p", {"routers": ["r1", "r2"], "first_gets_1": False, "plen": "31", "desc": False, "up": False},
                  routers, wires)
     p1 = plan(res, "r1")
     assert p1.lines == ["interface GigabitEthernet0/0", " ip address 10.12.12.1 255.255.255.254"]
@@ -781,3 +782,16 @@ def test_dialog_refresh_interval_is_remembered():
     for d in (d1, d2):
         d.deleteLater()
     app.processEvents()
+
+
+def test_p2p_number_order_follows_the_cable():
+    routers, wires = lab()
+    wires[2] = Wire("r6", "ge-0/0/0.0", "r5", "Gi0/3")                 # drawn from R6 to R5
+    res = render("p2p", {"routers": ["r5", "r6"]}, routers, wires)
+    assert res.info == ["R6 ge-0/0/0.0 10.65.65.1 - R5 Gi0/3 10.65.65.2  (10.65.65.0/30)"]
+    assert "set interfaces ge-0/0/0 unit 0 family inet address 10.65.65.1/30" in plan(res, "r6").lines
+    assert " ip address 10.65.65.2 255.255.255.252" in plan(res, "r5").lines
+    res = render("p2p", {"routers": ["r5", "r6"], "order": "low"}, routers, wires)
+    assert res.info == ["R5 Gi0/3 10.56.56.1 - R6 ge-0/0/0.0 10.56.56.2  (10.56.56.0/30)"]
+    res = render("p2p", {"routers": ["r1", "r2", "r3"], "order": "high"}, routers, wires)
+    assert [x.split("  ")[1] for x in res.info] == ["(10.21.21.0/30)", "(10.31.31.0/30)"]

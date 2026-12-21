@@ -8,9 +8,9 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialogButtonBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
-                               QSplitter,
+                               QScrollArea, QSplitter,
                                QTabBar, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import cfg_templates as CT
@@ -93,9 +93,18 @@ class TemplateDialog(LabDeskDialog):
         self.msgs = QLabel()
         self.msgs.setWordWrap(True)
         self.msgs.setTextFormat(Qt.RichText)
-        rv.addWidget(self.msgs)
+        self.msgs.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        msg_scroll = QScrollArea()                      # a long list scrolls instead of squeezing the preview
+        msg_scroll.setWidget(self.msgs)
+        msg_scroll.setWidgetResizable(True)
+        msg_scroll.setFrameShape(QFrame.NoFrame)
+        msg_scroll.setMinimumHeight(150)
+        msg_scroll.setMaximumHeight(220)
+        rv.addWidget(msg_scroll)
         split.addWidget(right)
-        split.setSizes([360, 620])
+        split.setSizes([440, 540])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
         self.body.addWidget(split, 1)
 
         self.cancel_button("Close")
@@ -264,6 +273,9 @@ class TemplateDialog(LabDeskDialog):
                 w.toggled.connect(self._changed)
             elif f.kind in ("choice", "router", "wire"):
                 w = QComboBox()
+                w.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)   # long texts: no wide window
+                w.setMinimumContentsLength(22)
+                w.view().setMinimumWidth(w.view().sizeHintForColumn(0))
                 for v, txt in f.choices:
                     w.addItem(txt, v)
                 if f.kind == "choice":
@@ -375,7 +387,9 @@ class TemplateDialog(LabDeskDialog):
             html.append(f"<div style='color:#d9534f'>✖ {_esc(e)}</div>")
         for w in self.result_.warnings:
             html.append(f"<div style='color:#c88a00'>⚠ {_esc(w)}</div>")
-        for p in self.result_.plans:
+        if self.result_.info:
+            html.append("<div><b>Cables</b></div>" + "".join(f"<div>• {_esc(x)}</div>" for x in self.result_.info))
+        for p in [] if self.result_.info else self.result_.plans:     # P2P: the cable list says it already
             if p.notes:
                 html.append(f"<div>• <b>{_esc(p.label)}</b>: {_esc('; '.join(p.notes))}</div>")
         self.msgs.setText("".join(html))

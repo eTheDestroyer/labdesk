@@ -115,6 +115,7 @@ class Result:
     plans: list[RouterPlan] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    info: list[str] = field(default_factory=list)          # plain lines shown above the per-router notes
 
     @property
     def ok(self) -> bool:
@@ -202,16 +203,21 @@ def proprietary_text(found: list[tuple[str, str]], who: str = "Juniper") -> str:
 TEMPLATES: dict[str, Template] = {
     "p2p": Template("p2p", "P2P", [
         Field("pattern", "Addresses", "choice", "xy.xy",
-              choices=(("xy.xy", "10.12.12.0 - router numbers in the 2nd and 3rd octets (R1-R2)"),
-                       ("0.xy", "10.0.12.0 - router numbers in the 3rd octet"))),
+              choices=(("xy.xy", "10.XY.XY.0 - both router numbers in octets 2 and 3 (R1-R2 = 10.12.12.0)"),
+                       ("0.xy", "10.0.XY.0 - both router numbers in octet 3 (R1-R2 = 10.0.12.0)"))),
+        Field("order", "Number order", "choice", "drawn",
+              choices=(("drawn", "As each cable is drawn (R1 to R2 = 12, R6 to R5 = 65)"),
+                       ("low", "Lower number first (R5-R6 = 56)"),
+                       ("high", "Higher number first (R5-R6 = 65)"))),
         Field("first", "First octet", "int", 10, lo=1, hi=223),
         Field("plen", "Prefix", "choice", "30", choices=(("30", "/30 (.1 and .2)"), ("31", "/31 (.0 and .1)"))),
-        Field("low_first", "The lower-numbered router gets the first address", "bool", True,
-              help="R1-R2: R1 .1, R2 .2. Off: the higher number gets the first address."),
+        Field("first_gets_1", "The router whose number comes first gets .1", "bool", True,
+              help="R6 to R5 (65): R6 .1, R5 .2. Off: the other way round."),
         Field("desc", "Describe the ports ('to R2')", "bool", True),
         Field("up", "Bring the ports up (no shutdown)", "bool", True),
-    ], blurb="Numbers every cable between the ticked routers from the router numbers: R1-R2 = 10.12.12.0/30, "
-             "R2-R3 = 10.23.23.0/30. A second cable between the same two routers takes the next /30."),
+    ], blurb="One subnet per cable, from the numbers of the two routers it joins (R1-R2 = 10.12.12.0/30, "
+             "R6-R5 = 10.65.65.0/30); each end gets one address. Only cables between the ticked routers. A second "
+             "cable between the same two routers takes the next /30."),
     "bgp": Template("bgp", "BGP", [
         Field("asn", "AS number", "int", 65000, lo=1, hi=4294967295,
               help="iBGP: every router uses it. eBGP: the first router uses it, the next ones +1, +2, ..."),
@@ -1049,16 +1055,25 @@ def router_number(label: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def p2p_digits(na: int, nb: int, order: str = "drawn") -> tuple[int, int]:
+    """The two router numbers in the order they are written into the address ('drawn': as given)."""
+    if order == "low":
+        return min(na, nb), max(na, nb)
+    if order == "high":
+        return max(na, nb), min(na, nb)
+    return na, nb
+
+
 def p2p_subnet(na: int, nb: int, first: int = 10, pattern: str = "xy.xy", plen: int = 30,
                index: int = 0) -> ipaddress.IPv4Network:
-    """R1-R2 -> 10.12.12.0/30 ('xy.xy') or 10.0.12.0/30 ('0.xy'); ``index`` = the n-th cable between the same
-    two routers (the next /30 or /31 in the same /24).  ValueError when the numbers don't fit an octet."""
-    lo, hi = sorted((na, nb))
-    if lo == hi:
-        raise ValueError(f"both routers are number {lo}")
-    xy = int(f"{lo}{hi}")
+    """Numbers written in the order given: (1, 2) -> 10.12.12.0/30 ('xy.xy') or 10.0.12.0/30 ('0.xy'), (6, 5) ->
+    10.65.65.0/30; ``index`` = the n-th cable with the same numbers (the next block in the same /24).
+    ValueError when the numbers don't fit an octet."""
+    if na == nb:
+        raise ValueError(f"both routers are number {na}")
+    xy = int(f"{na}{nb}")
     if xy > 255:
-        raise ValueError(f"R{lo}-R{hi} gives {xy}, more than 255 fits in an octet")
+        raise ValueError(f"R{na}-R{nb} gives {xy}, more than 255 fits in an octet")
     size = 2 ** (32 - plen)
     if index * size >= 256:
         raise ValueError("too many cables between the same two routers")
@@ -1071,8 +1086,8 @@ def _p2p(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
     first = _int(params, f["first"], res.errors)
     if first is None:
         return
-    pattern, plen = _choice(params, f["pattern"]), int(_choice(params, f["plen"]))
-    low_first, desc, up = (bool(params.get(k, f[k].default)) for k in ("low_first", "desc", "up"))
+    pattern, plen, order = _choice(params, f["pattern"]), int(_choice(params, f["plen"])), _choice(params, f["order"])
+    first_gets_1, desc, up = (bool(params.get(k, f[k].default)) for k in ("first_gets_1", "desc", "up"))
     nums = {r.key: router_number(r.label) for r in sel}
     nonum = [r.label for r in sel if nums[r.key] is None]
     if nonum:
@@ -1087,20 +1102,21 @@ def _p2p(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
     undo: dict[str, list[str]] = {r.key: [] for r in sel}
     notes: dict[str, list[str]] = {r.key: [] for r in sel}
     seen: dict[tuple, int] = {}
-    for w in sorted(cables, key=lambda w: tuple(sorted((nums[w.a], nums[w.b])))):
+    for w in sorted(cables, key=lambda w: p2p_digits(nums[w.a], nums[w.b], order)):
+        da, db = p2p_digits(nums[w.a], nums[w.b], order)
+        if (da, db) != (nums[w.a], nums[w.b]):           # write the cable from the router whose number comes first
+            w = Wire(w.b, w.b_if, w.a, w.a_if)
         ra, rb = by[w.a], by[w.b]
-        pair = tuple(sorted((nums[w.a], nums[w.b])))
-        idx = seen.get(pair, 0)
-        seen[pair] = idx + 1
+        idx = seen.get((da, db), 0)
+        seen[(da, db)] = idx + 1
         try:
-            net = p2p_subnet(nums[w.a], nums[w.b], first, pattern, plen, idx)
+            net = p2p_subnet(da, db, first, pattern, plen, idx)
         except ValueError as e:
             res.errors.append(f"{wire_id(w, by)}: {e}")
             continue
         hosts = [net.network_address, net.network_address + 1] if plen == 31 else list(net.hosts())[:2]
-        a_low = nums[w.a] < nums[w.b]
-        a_ip = hosts[0] if a_low == low_first else hosts[1]
-        b_ip = hosts[1] if a_ip == hosts[0] else hosts[0]
+        a_ip, b_ip = (hosts[0], hosts[1]) if first_gets_1 else (hosts[1], hosts[0])
+        res.info.append(f"{ra.label} {_short(w.a_if)} {a_ip} - {rb.label} {_short(w.b_if)} {b_ip}  ({net})")
         if idx:
             res.warnings.append(f"{ra.label}-{rb.label}: cable {idx + 1} between them gets {net}")
         for r, ifname, ip, peer in ((ra, w.a_if, a_ip, rb), (rb, w.b_if, b_ip, ra)):
