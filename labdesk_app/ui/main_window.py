@@ -2243,8 +2243,13 @@ class MainWindow(QMainWindow):
             self.notify(f"Template {title}: " + ("done" if not bad else f"{len(bad)} router(s) failed - see the "
                                                                           "event log"), "info" if not bad else "warn")
             self.poll()
+        from ..apply_progress import ApplyProgress
+        from .apply_progress_dialog import ApplyProgressDialog
+        prog = ApplyProgress(plans)                     # one row + timer per router, until it reaches it
+        self._apply_progress = ApplyProgressDialog(prog, f"Template {title}", self)
+        self._apply_progress.show()
         self.runner.submit(self.ctl.apply_template_plans, plans, f"LabDesk template {title} {verb.lower()}",
-                           on_done=done, on_error=self.on_error("Template", True))
+                           prog.update, on_done=done, on_error=self.on_error("Template", True))
 
     def open_probe_settings(self, key: str | None = None):
         """View ▸ Probe settings… (or right-click a device ▸ Probe settings for <label>…): intervals, protocol

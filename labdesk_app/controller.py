@@ -1018,12 +1018,23 @@ class LabController:
         routers, wires = CT.collect(view, facts)
         return routers, wires, opened
 
-    def apply_template_plans(self, plans: list, comment: str = "LabDesk template") -> list[tuple[bool, str]]:
+    def apply_template_plans(self, plans: list, comment: str = "LabDesk template",
+                             progress=None) -> list[tuple[bool, str]]:
         """Type / commit each plan (key, label, vendor, lines) on its router - the user's action (the dialog asked
         first).  Cisco: console 'configure terminal' + write memory; Juniper: one SSH commit (set/delete lines,
         commit check, rolled back on any error).  One router failing does not stop the others."""
         out: list[tuple[bool, str]] = []
+
+        def tell(key, state, text=""):          # the per-router timer window (apply_progress); never fatal
+            if progress is not None:
+                try:
+                    progress(key, state, text)
+                except Exception:  # noqa: BLE001
+                    pass
         if self.telemetry is None:
+            for key, _label, _vendor, lines in plans:
+                if lines:
+                    tell(key, "failed", "telemetry is off")
             return [(False, "telemetry is off: nothing applied")]
         for key, label, vendor, lines in plans:
             if not lines:
@@ -1033,15 +1044,19 @@ class LabController:
             if wrong:                       # the other vendor's protocol / syntax: refused before anything is typed
                 out.append((False, f"{label}: not sent - " + (CT.proprietary_text(wrong, label) if vendor == "juniper"
                                                               else CT.junos_text(wrong, label))))
+                tell(key, "failed", out[-1][1].split(": ", 1)[1])
                 continue
+            tell(key, "sending")
             try:
                 if vendor == "juniper":
                     r = self.telemetry.configure_junos(key, lines, comment=comment)
                 else:
                     r = self.telemetry.configure(key, lines, save=True, enable_secret=cloud.LAB_ENABLE_SECRET)
                 out.append((r.ok, f"{label}: {r.text}"))
+                tell(key, "done" if r.ok else "failed", r.text)
             except Exception as e:  # noqa: BLE001
                 out.append((False, f"{label}: {type(e).__name__}: {e}"))
+                tell(key, "failed", f"{type(e).__name__}: {e}")
         return out
 
     def factory_reset(self, key: str, label: str, vendor: str) -> str:
