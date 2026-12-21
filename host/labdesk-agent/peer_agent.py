@@ -371,6 +371,9 @@ def do_frr(a: str, req: dict, conf: dict) -> dict:
                 f.write(FRR_DAEMONS)
             os.chmod(tmp, 0o644)
             run(docker("cp", tmp, f"{ctr}:/etc/frr/daemons"), 30)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("service integrated-vtysh-config\n")
+            run(docker("cp", tmp, f"{ctr}:/etc/frr/vtysh.conf"), 30)
         finally:
             os.unlink(tmp)
         run(build_wire_create(conf, ctr, links), 60)

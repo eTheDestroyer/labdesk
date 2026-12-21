@@ -364,3 +364,16 @@ def test_frr_refuses_containers_labdesk_did_not_make(dock):
     with pytest.raises(A.AgentError, match="not created by LabDesk"):
         A.do({"action": "frr_delete", "name": "ld-r7"}, FCONF)            # its wire is someone else's
     assert not any(c[1] == "rm" for c in dock.cmds)
+
+
+def test_bridge_accepts_controller_or_gateway_only():
+    route = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n"
+             "eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n"
+             "eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\n")
+    gw = B.default_gateway(route)
+    assert gw == "172.17.0.1"
+    assert B.accept(("100.64.0.1", 4789), "100.64.0.1", gw)
+    assert B.accept(("172.17.0.1", 4789), "100.64.0.1", gw)          # Tailscale SNAT on the way in
+    assert not B.accept(("172.17.0.5", 4789), "100.64.0.1", gw)       # another container
+    assert not B.accept(("100.64.0.9", 4789), "100.64.0.1", gw)
+    assert B.default_gateway("Iface\tDestination\tGateway\n") is None
