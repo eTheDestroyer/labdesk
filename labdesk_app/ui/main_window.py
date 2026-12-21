@@ -112,6 +112,16 @@ def unavailable_reason(d) -> str:
         return plat.LINUX_ONLY_TIP
     if d.key == "ext_cloud" and not plat.HAS_CLOUD:
         return plat.CLOUD_LINUX_ONLY_TIP
+    if d.backend == "peer":
+        from .. import remote
+        try:
+            if remote.load_conf() is None:
+                return ("No other PC is set up: install host/labdesk-agent there (FRR mode) and list it in "
+                        f"{remote.PEERS_FILE}")
+        except remote.RemoteError as e:
+            return str(e)
+        if not plat.HAS_KVM:
+            return "Cables to another PC end on a host-KVM VM: " + plat.LINUX_ONLY_TIP
     return ""
 
 
@@ -170,6 +180,10 @@ class Palette(QListWidget):
         self._section("Host KVM (outside CML)" + (" - Linux only" if not plat.HAS_KVM else ""))
         for d in DEVICE_TYPES:
             if d.backend == "kvm":
+                self._add(d)
+        self._section("Another PC (over Tailscale)")
+        for d in DEVICE_TYPES:
+            if d.backend == "peer":
                 self._add(d)
 
     def _add(self, d):
@@ -1875,6 +1889,9 @@ class MainWindow(QMainWindow):
             if not confirm(self, "Create host VM", f"Create a host-KVM VM “{d.title}” via libvirt?", "Create VM",
                            destructive=False, detail=text.split("\n\n", 1)[1]):
                 return
+        if d.backend == "peer":
+            self._add_remote_router(x, y)
+            return
         self.log(f"adding {d.title}…")
         if type_key == "ext_cloud":
             self.runner.submit(self.ctl.add_device, type_key, x, y, on_done=self._cloud_added,
@@ -1883,6 +1900,33 @@ class MainWindow(QMainWindow):
         self.runner.submit(self.ctl.add_device, type_key, x, y,
                            on_done=lambda key: (self.log(f"added {d.title}", "ok"), self.poll()),
                            on_error=self.on_error(f"add {d.title}", True))
+
+    def _add_remote_router(self, x: float, y: float):
+        """'Runs on': a router on another PC (remote.py / host/labdesk-agent)."""
+        from .. import remote
+        from ..catalog import next_label
+        from .remote_dialog import RunsOnDialog
+        try:
+            conf = remote.load_conf()
+        except remote.RemoteError as e:
+            info(self, "Another PC", str(e))
+            return
+        if conf is None:
+            info(self, "Another PC", unavailable_reason(BY_KEY["frr"]))
+            return
+        taken = {it.label for it in self.scene.nodes.values()}
+        dlg = RunsOnDialog(conf, next_label("R", taken), remote.free_my_ports(conf, self.ctl.state.data.get("labs")
+                                                                              or {}), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        pc, label, ports = dlg.choice()
+        if not pc:
+            return
+        self.log(f"creating {label or 'a router'} on {pc}…")
+        self.runner.submit(self.ctl.add_remote_router, pc, x, y, label or None, ports,
+                           on_done=lambda key: (self.log(f"{self._label(key)} is running on {pc} - cable it to a "
+                                                         "host VM here (Shift-drag)", "ok"), self.poll()),
+                           on_error=self.on_error(f"router on {pc}", True))
 
     # ------------------------------------------------------- Internet cloud
     def _cloud_added(self, key: str):
@@ -2006,6 +2050,22 @@ class MainWindow(QMainWindow):
                     "return path - you see the exact commands before anything is applied."):
                 QTimer.singleShot(1500, lambda: self.auto_configure_cloud(rk))
             return
+        vms = [(k, lbl) for k, lbl in res.needs_restart if k.startswith("kvm:")]
+        if vms:
+            names = ", ".join(lbl for _, lbl in vms)
+            if confirm(
+                    self, "Cable to another PC", f"Restart {names} now?", "Restart", cancel="Later",
+                    detail=f"{names} gets the new port at its next start (libvirt can't add this kind of port to a "
+                    "running VM). LabDesk shuts it down cleanly, then starts it again; a vJunos takes about 8 "
+                    "minutes to boot. Save its configuration first if it has uncommitted changes."):
+                for key, lbl in vms:
+                    self.log(f"restarting {lbl} (clean shutdown, then start)…")
+                    self.runner.submit(self.ctl.restart_vm, key,
+                                       on_done=lambda _=None, l=lbl: (self.log(f"{l} started again", "ok"), self.poll()),
+                                       on_error=self.on_error(f"restart {lbl}", True))
+            else:
+                self.log(f"{names}: the new port appears after its next restart", "warn")
+            return
         if res.needs_restart:
             names = ", ".join(lbl for _, lbl in res.needs_restart)
             if confirm(
@@ -2046,6 +2106,10 @@ class MainWindow(QMainWindow):
         if key.startswith("kvm:"):
             info(self, "Rename", "Host-KVM VMs keep their libvirt name; delete and re-create to rename.")
             return
+        if key.startswith("peer:"):
+            info(self, "Rename", "A router on another PC keeps its name (its container's); delete and re-create "
+                                 "to rename.")
+            return
         new = TextPrompt.ask(self, "Rename", f"New name for {item.label}", item.label, "Rename",
                              validator(validate.cml_label))
         if new and new.strip() != item.label:
@@ -2062,6 +2126,11 @@ class MainWindow(QMainWindow):
         extra = ""
         if any(n.key.startswith("kvm:") for n in nodes):
             extra = "\n\nHost VMs are destroyed and their disks (overlays) removed."
+        remote_pcs = sorted({(n.nv.raw or {}).get("runs_on", "") for n in nodes
+                             if n.key.startswith("peer:") and n.nv is not None})
+        if remote_pcs:
+            extra += (f"\n\nRouters on {', '.join(remote_pcs)} are removed there, with their configuration; "
+                      "their cables leave the VMs here at the VMs' next restart.")
         verb = "Delete Node" if len(nodes) == 1 and not links else ("Delete Link" if len(links) == 1 and not nodes
                                                                     else "Delete")
         if not confirm(self, "Delete", f"Delete {what}?", verb, detail=extra.strip()):

@@ -158,6 +158,8 @@ class State:
             lab.setdefault("kvm", {})          # name -> {kind, x, y}
             lab.setdefault("kvm_links", [])    # [{a, b, net, connector?}]
             lab.setdefault("mgmt", {})         # node key -> {ip, user}
+            lab.setdefault("remote", {})       # routers on another PC (remote.py): name -> {peer, label, ports..}
+            lab.setdefault("remote_links", [])  # their cables: [{a, label_a, mac_a, b: peer:<name>, port}]
             return lab
 
     @property

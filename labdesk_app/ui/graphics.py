@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
 TILE = 72.0            # V8: 64 -> 72 px, centre-anchored (saved layouts do not shift)
 
 STRIP_TEXT = {"iosv": "IOSv", "iol-xe": "IOL-XE", "iosvl2": "IOSvL2", "vjunos": "Junos", "fortios": "FortiOS",
-              "alpine": "Linux", "asav": "ASAv", "ap": "AP"}
+              "alpine": "Linux", "asav": "ASAv", "ap": "AP", "frr": "FRR"}
 
 
 def tile_kind(dtype: DeviceType) -> str:
@@ -772,6 +772,13 @@ class NodeItem(_HitMixin, QGraphicsObject):
     def is_internet(self) -> bool:
         return self.dtype.key == "ext_cloud"
 
+    @property
+    def runs_on(self) -> str:
+        """The other PC a remote router runs on ('' for the devices on this PC)."""
+        if self.dtype.backend != "peer":
+            return ""
+        return str((getattr(self.nv, "raw", None) or {}).get("runs_on") or "another PC")
+
     def refresh_tooltip(self) -> None:
         self._update_tooltip()
 
@@ -801,8 +808,15 @@ class NodeItem(_HitMixin, QGraphicsObject):
 
     def _update_tooltip(self):
         st = STATE_TEXT.get(self.state, self.state)
-        lines = [f"<b>{self.label}</b> · {self.dtype.title}",
-                 f"{'VM' if self.dtype.backend == 'kvm' else 'CML'} state: {st}"]
+        runs_on = self.runs_on
+        if runs_on:
+            lines = [f"<b>{html.escape(self.label)}</b> · FRR router", f"runs on {html.escape(runs_on)} · {st}"]
+            err = (getattr(self.nv, "raw", None) or {}).get("error")
+            if err and self.state in ("DISCONNECTED", "unknown"):
+                lines.append(f"<i>{html.escape(err)}</i>")
+        else:
+            lines = [f"<b>{self.label}</b> · {self.dtype.title}",
+                     f"{'VM' if self.dtype.backend == 'kvm' else 'CML'} state: {st}"]
         nt = getattr(self.nv, "tele", None)
         if nt is not None:
             if nt.summary:
@@ -1199,10 +1213,13 @@ class NodeItem(_HitMixin, QGraphicsObject):
             p.setFont(lf)
             p.setPen(tk.ink if not sel else (tk.accent_text if not tk.dark else tk.N(12)))
             p.drawText(name_r, halign | Qt.AlignVCenter, self.label)
-            if self.state not in ("BOOTED", "running") and kind not in ("cloud",):
+            remote_pc = self.runs_on
+            if (self.state not in ("BOOTED", "running") or remote_pc) and kind not in ("cloud",):
                 sf = T.type("small")
                 p.setFont(sf)
                 word = STATE_TEXT.get(self.state, self.state)
+                if remote_pc:                         # remote marker: where it runs, always shown
+                    word = f"on {remote_pc}" if self.state in ("BOOTED", "running") else f"{word} · on {remote_pc}"
                 tw = T.fm(sf).horizontalAdvance(word)
                 gsz = 7.0
                 total = tw + gsz + 4

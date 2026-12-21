@@ -10,7 +10,7 @@ class DeviceType:
     title: str
     vendor: str            # cisco | juniper | fortinet | linux | generic
     shape: str             # router | switch | host | cloud | firewall | hub | ap
-    backend: str           # cml | kvm
+    backend: str           # cml | kvm | peer (runs on another PC, remote.py)
     prefix: str            # default label prefix (R -> R1, R2 ...)
     node_definition: str = ""
     configuration: str = ""       # default CML configuration (external connector mode etc.)
@@ -69,6 +69,10 @@ DEVICE_TYPES: list[DeviceType] = [
                note="Host KVM VM: 4 vCPU / 5 GB RAM", counts_against_limit=False),
     DeviceType("fortios", "Fortinet FortiOS (unlicensed)", "fortinet", "firewall", "kvm", "FGT",
                note="Host KVM VM: unlicensed - routing/OSPF ok, does NOT forward traffic",
+               counts_against_limit=False),
+    DeviceType("frr", "FRR router on another PC", "frr", "router", "peer", "R",
+               note="FRRouting 10.2 in Docker on another PC, over Tailscale (no KVM needed there): BGP, OSPF, "
+                    "static routes, BFD. Cable it to a host-KVM VM (vJunos) on this PC. Keep the MTU at 1230",
                counts_against_limit=False),
 ]
 

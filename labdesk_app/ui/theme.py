@@ -118,6 +118,7 @@ VENDOR_COLORS = {
     "juniper": ("#7FB03A", "#3F6B14", "Junos"),
     "fortinet": ("#EE4B3B", "#9A1B10", "FortiOS"),
     "linux": ("#64748B", "#334155", "Linux"),
+    "frr": ("#8B6BD6", "#4B2F8F", "FRR"),
     "generic": ("#8A94A0", "#525C68", ""),
 }
 

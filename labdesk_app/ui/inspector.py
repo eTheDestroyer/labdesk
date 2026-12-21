@@ -1137,6 +1137,8 @@ class Inspector(QWidget):
         self.glyph.setPixmap(device_pixmap(dtype, 28, self.devicePixelRatioF() or 2.0))
         self.title.setText(html.escape(nv.label))
         backend = "host KVM" if dtype.backend == "kvm" else "CML"
+        if dtype.backend == "peer":                                     # a router on another PC (remote.py)
+            backend = f"on {(nv.raw or {}).get('runs_on') or 'another PC'}"
         short = dtype.title.split(" (")[0]
         self.kind.setText(f"<span style='color:{_gray()}'>{html.escape(short)} · {html.escape(nv.label)} · "
                           f"{backend}</span>")

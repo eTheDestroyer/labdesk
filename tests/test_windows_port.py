@@ -322,9 +322,13 @@ def test_palette_disables_kvm_and_cloud_on_windows(qapp, windows):
     assert unavailable_reason(BY_KEY["iosv"]) == ""
 
 
-def test_palette_unchanged_on_linux(qapp, monkeypatch):
+def test_palette_unchanged_on_linux(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(plat, "HAS_KVM", True)
     monkeypatch.setattr(plat, "HAS_CLOUD", True)
+    from labdesk_app import remote                  # "another PC" entries need one set up (else greyed out)
+    (tmp_path / "peers.json").write_text('{"local_ip": "100.64.0.1", "udp_ports": [4789, 4789], '
+                                         '"peers": [{"name": "PC2", "ip": "100.64.0.2"}]}')
+    monkeypatch.setattr(remote, "PEERS_FILE", tmp_path / "peers.json")
     from PySide6.QtCore import Qt
 
     from labdesk_app.ui.main_window import Palette

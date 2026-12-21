@@ -355,8 +355,10 @@ def build_card(nv, *, creds=None, show_passwords: bool = True, mgmt_ip: str | No
     nt = getattr(nv, "tele", None)
     platform = (getattr(dtype, "title", "") or "").split(" (")[0]
     backend = "host KVM" if getattr(dtype, "backend", "") == "kvm" else "CML"
+    if getattr(dtype, "backend", "") == "peer":                          # a router on another PC (remote.py)
+        backend = f"on {(getattr(nv, 'raw', None) or {}).get('runs_on') or 'another PC'}"
     word, tone, glyph = STATE_WORDS.get(nv.state, (str(nv.state or "unknown").capitalize(), "muted", "neutral"))
-    word = f"{'VM' if backend == 'host KVM' else 'CML'}: {word}"       # runtime state from CML / libvirt
+    word = f"{'VM' if backend == 'host KVM' else 'CML' if backend == 'CML' else 'Docker'}: {word}"   # runtime state
     m = CardModel(nv.key, nv.label, f"{platform} · {backend}" if platform else backend,
                   getattr(dtype, "vendor", "generic") or "generic", word, tone, glyph)
     if mgmt_ip:

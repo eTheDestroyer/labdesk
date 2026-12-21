@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from . import cloud, config, kvm, launchers, passthrough, validate
+from . import cloud, config, kvm, launchers, passthrough, peer, remote, validate
 from .catalog import BY_KEY, NON_COUNTING_DEFS, DeviceType, default_config, next_label, type_for_cml_node
 from .cml_api import (ACTIVE_STATES, CMLClient, CMLError, NodeLockedError, Snapshot, node_needs_wipe_for_new_link,
                       plug_in_live,
@@ -147,6 +147,7 @@ class LabController:
         self.first_login_seeded: list[str] = []  # labels seeded since the UI last asked (pop_first_login_seeded)
         self.ports_plugged: list[str] = []       # "R4 Gi0/0" started by _plug_ports since the UI last asked
         self._plug_tried: dict[str, float] = {}  # iface id -> monotonic time of the last start attempt
+        self.remote_states = remote.RemoteStates()   # routers on another PC: state, read in the background
         self.telemetry = None
         if telemetry:
             from .telemetry import TelemetryEngine
@@ -363,6 +364,7 @@ class LabController:
             links.append(LinkView(f"kvm:{i}", kl["a"], kl["b"], kl.get("label_a", ""),
                                   short_ifname(kl.get("label_b", "")) if direct else kl.get("label_b", ""),
                                   "up", dashed=not direct))
+        self._remote_views(lab_id, lab_state, views, links)
         title = snap.lab.get("lab_title", self.lab_title)
         self.lab_title = title
         mine = sum(1 for n in snap.nodes if n.get("node_definition") not in NON_COUNTING_DEFS
@@ -374,6 +376,29 @@ class LabController:
         if self.telemetry is not None:
             self._attach_telemetry(view, tsnap, lab_state, kvm_states, full, kvm_links)
         return view
+
+    def _remote_views(self, lab_id: str, lab_state: dict, views: list, links: list) -> None:
+        """Routers on another PC (remote.py) and their cables, drawn like the others."""
+        adopted = remote.take_adoption(lab_id, lab_state)
+        if adopted:
+            self.state.save()
+        if not lab_state["remote"]:
+            return
+        try:
+            conf = remote.load_conf()
+        except remote.RemoteError:
+            conf = None
+        for name, meta in lab_state["remote"].items():
+            pname = meta.get("peer", "")
+            p = conf.peers.get(pname) if conf else None
+            st = self.remote_states.state(p, name) if p else "DISCONNECTED"
+            views.append(NodeView(f"peer:{name}", meta.get("label", name), BY_KEY["frr"], st,
+                                  float(meta.get("x", 0)), float(meta.get("y", 0)),
+                                  {"kind": "frr", "runs_on": pname, "name": name,
+                                   "error": self.remote_states.error(pname) if p else
+                                   f"{pname} is not in {remote.PEERS_FILE.name}"}))
+        for i, rl in enumerate(lab_state["remote_links"]):
+            links.append(LinkView(f"rl:{i}", rl["a"], rl["b"], rl.get("label_a", ""), rl.get("label_b", ""), "up"))
 
     def _shared_nets(self, lab_state: dict, full: bool) -> frozenset[str]:
         """This lab's private VM networks that another running LabDesk VM (another lab's) also uses - such a
@@ -502,11 +527,15 @@ class LabController:
     # ---------------------------------------------------------------- nodes
     def existing_labels(self) -> set[str]:
         labels = {n.get("label", "") for n in self.client.nodes(self._lab())}
-        labels |= set(self.state.lab(self._lab())["kvm"].keys())
+        lab = self.state.lab(self._lab())
+        labels |= set(lab["kvm"].keys())
+        labels |= {m.get("label", "") for m in lab["remote"].values()}
         return labels
 
     def add_device(self, type_key: str, x: float, y: float, label: str | None = None, log=print) -> str:
         dtype = BY_KEY[type_key]
+        if dtype.backend == "peer":
+            raise CMLError("a router on another PC is added with add_remote_router (pick the PC it runs on)")
         lab_id = self._lab()
         if not label and dtype.key == "ext_cloud":
             existing = self.existing_labels()
@@ -525,10 +554,45 @@ class LabController:
         self.state.save()
         return f"kvm:{name}"
 
+    def add_remote_router(self, peer_name: str, x: float, y: float, label: str | None = None,
+                          ports: int = 2) -> str:
+        """Create an FRR router on another PC (Runs on: ``peer_name``) with ``ports`` cable ports."""
+        conf = remote.load_conf()
+        if conf is None:
+            raise CMLError(f"no other PC is set up ({remote.PEERS_FILE})")
+        p = conf.peer(peer_name)
+        lab = self.state.lab(self._lab())
+        label = (label or "").strip() or next_label("R", self.existing_labels())
+        if label in self.existing_labels():
+            raise CMLError(f"name {label} already used in this lab")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,22}", label):
+            raise CMLError("router names: a letter, then letters, digits or '-' (up to 23)")
+        name = peer.vm_name(label)
+        for other in (self.state.data.get("labs") or {}).values():
+            if name in ((other or {}).get("remote") or {}):
+                raise CMLError(f"a router called {label} already exists on {peer_name} (in this or another lab)")
+        cables = remote.allocate(conf, peer_name, ports, self.state.data.get("labs") or {})
+        peer.create_frr(p, label, [(c["port"], c["peer_port"], c["my_port"]) for c in cables])
+        lab["remote"][name] = {"peer": peer_name, "label": label, "kind": "frr", "x": x, "y": y, "ports": cables}
+        self.state.save()
+        self.remote_states.invalidate(peer_name)
+        return f"peer:{name}"
+
+    def _remote(self, ident: str) -> tuple[dict, peer.Peer]:
+        meta = self.state.lab(self._lab())["remote"].get(ident)
+        if meta is None:
+            raise CMLError(f"no remote router {ident} in this lab")
+        conf = remote.load_conf()
+        if conf is None:
+            raise CMLError(f"no other PC is set up ({remote.PEERS_FILE})")
+        return meta, conf.peer(meta.get("peer", ""))
+
     def label_of(self, key: str) -> str:
         kind, ident = key.split(":", 1)
         if kind == "kvm":
             return ident
+        if kind == "peer":
+            return (self.state.lab(self._lab())["remote"].get(ident) or {}).get("label", ident)
         n = self._last_nodes.get(ident) or self.client.node(self._lab(), ident)
         return n.get("label", ident)
 
@@ -537,13 +601,15 @@ class LabController:
         if kind == "cml":
             self.client.update_node(self._lab(), ident, x=int(x), y=int(y))
         else:
-            meta = self.state.lab(self._lab())["kvm"].get(ident)
+            meta = self.state.lab(self._lab())["remote" if kind == "peer" else "kvm"].get(ident)
             if meta is not None:
                 meta.update(x=x, y=y)
                 self.state.save()
 
     def rename(self, key: str, new_label: str) -> str:
         kind, ident = key.split(":", 1)
+        if kind == "peer":
+            raise CMLError("a router on another PC keeps its name (its container's); delete and re-create")
         if kind != "cml":
             raise CMLError("host-KVM VMs cannot be renamed (libvirt domain name); delete and re-create")
         new_label = validate.cml_label(new_label)
@@ -564,7 +630,18 @@ class LabController:
             self.client.delete_node(lab_id, ident)
             # host-VM links that went through this node
             lab["kvm_links"] = [l for l in lab["kvm_links"] if l.get("connector") != ident and l["b"] != key]
+        elif kind == "peer":
+            meta, p = self._remote(ident)
+            peer.call(p, "frr_delete", name=ident)
+            for i in reversed(range(len(lab["remote_links"]))):
+                if lab["remote_links"][i]["b"] == key:
+                    self._remove_remote_link(lab, i)
+            lab["remote"].pop(ident, None)
+            self.remote_states.invalidate(meta.get("peer", ""))
         else:
+            for i in reversed(range(len(lab["remote_links"]))):
+                if lab["remote_links"][i]["a"] == key:
+                    lab["remote_links"].pop(i)              # the VM (and its UDP port) goes with it
             for i in reversed(range(len(lab["kvm_links"]))):
                 l = lab["kvm_links"][i]
                 if key in (l["a"], l["b"]):
@@ -586,6 +663,11 @@ class LabController:
                                    "stop another node first")
             self.client.start_node(self._lab(), ident)
             return msg
+        if kind == "peer":
+            meta, p = self._remote(ident)
+            peer.call(p, "frr_start", name=ident)
+            self.remote_states.invalidate(p.name)
+            return ""
         kind_name = self.state.lab(self._lab())["kvm"].get(ident, {}).get("kind", "")
         kvm.start_vm(ident)
         return kvm.memory_warning(kind_name) or ""
@@ -594,8 +676,27 @@ class LabController:
         kind, ident = key.split(":", 1)
         if kind == "cml":
             self.client.stop_node(self._lab(), ident)
+        elif kind == "peer":
+            meta, p = self._remote(ident)
+            peer.call(p, "frr_stop", name=ident)
+            self.remote_states.invalidate(p.name)
         else:
             kvm.stop_vm(ident)
+
+    def restart_vm(self, key: str, timeout: float = 240) -> None:
+        """Shut a host VM down cleanly (forced after ``timeout``), then start it: a new NIC in its saved definition
+        (a cable to another PC) only appears after that."""
+        kind, ident = key.split(":", 1)
+        if kind != "kvm":
+            raise CMLError("restart_vm is for host-KVM VMs")
+        if kvm.domstate(ident) == "running":
+            kvm.stop_vm(ident, force=False)
+            end = time.time() + timeout
+            while kvm.domstate(ident) == "running" and time.time() < end:
+                time.sleep(3)
+            if kvm.domstate(ident) == "running":
+                kvm.stop_vm(ident, force=True)
+        kvm.start_vm(ident)
 
     def wipe(self, key: str, wait: bool = True) -> None:
         kind, ident = key.split(":", 1)
@@ -669,6 +770,15 @@ class LabController:
                 if n.get("node_definition") not in NON_COUNTING_DEFS and node_needs_wipe_for_new_link(n):
                     res.needs_restart.append((f"cml:{n['id']}", n["label"]))
             return res
+        if "peer" in (ka, kb):
+            other, rkey = (key_a, key_b) if kb == "peer" else (key_b, key_a)
+            if other.startswith("kvm:"):
+                return self._link_vm_peer(other[4:], rkey.split(":", 1)[1])
+            if other.startswith("peer:"):
+                raise CMLError("two routers on other PCs can't be cabled to each other yet - cable each to a "
+                               "host VM (vJunos) on this PC")
+            raise CMLError("a router on another PC cables to a host-KVM VM (vJunos / FortiOS) on this PC; CML "
+                           "nodes can't take a cable from another PC yet")
         if ka == "kvm" and kb == "kvm":
             return self._link_vm_vm(key_a[4:], key_b[4:])
         vm_key, cml_key = (key_a, key_b) if ka == "kvm" else (key_b, key_a)
@@ -733,10 +843,55 @@ class LabController:
             res.needs_restart.append((f"cml:{node['id']}", node["label"]))
         return res
 
+    def _link_vm_peer(self, vm: str, name: str) -> LinkResult:
+        """Host VM here <-> router on another PC: a UDP NIC on the VM (saved definition; libvirt can't hot-plug
+        it, so a running VM needs a restart) to the router's next free port."""
+        lab = self.state.lab(self._lab())
+        vmeta = lab["kvm"].get(vm)
+        if vmeta is None:
+            raise CMLError(f"no host VM {vm} in this lab")
+        meta, p = self._remote(name)
+        key = f"peer:{name}"
+        port = remote.free_port(meta, lab["remote_links"], key)
+        if port is None:
+            raise CMLError(f"{meta['label']} has no free port (it has {len(meta.get('ports') or [])}); delete it "
+                           "and add it again with more ports")
+        conf = remote.load_conf()
+        before = set(_domiflist_macs(vm, inactive=True))
+        running = kvm.attach_udp_nic(vm, conf.local_ip, port["my_port"], p.ip, port["peer_port"])
+        mac = next(iter(set(_domiflist_macs(vm, inactive=True)) - before), "")
+        idx = int(vmeta.get("nics", 1))
+        vmeta["nics"] = idx + 1
+        if_a = kvm.guest_nic_name(vmeta["kind"], idx)
+        lab["remote_links"].append({"a": f"kvm:{vm}", "label_a": if_a, "mac_a": mac, "b": key,
+                                    "label_b": f"ge{port['port']}", "port": port["port"]})
+        self.state.save()
+        res = LinkResult(f"rl:{len(lab['remote_links']) - 1}",
+                         f"link {vm} {if_a} <-> {meta['label']} ge{port['port']} on {p.name} (over Tailscale; "
+                         f"MTU {remote.LINK_MTU} on both ends - Junos: mtu {remote.LINK_MTU + 14})")
+        if running:
+            res.needs_restart.append((f"kvm:{vm}", vm))
+        return res
+
+    def _remove_remote_link(self, lab: dict, index: int) -> None:
+        l = lab["remote_links"].pop(index)
+        vm, mac = l["a"][4:], l.get("mac_a")
+        if l["a"].startswith("kvm:") and mac:
+            try:          # saved definition only; the port leaves a running VM at its next restart
+                kvm.run(kvm.virsh("detach-interface", "--domain", vm, "--type", "udp", "--mac", mac, "--config"),
+                        timeout=30)
+            except kvm.KvmError:
+                pass
+
     def delete_link(self, link_key: str) -> None:
         kind, ident = link_key.split(":", 1)
         if kind == "cml":
             self.client.delete_link(self._lab(), ident)
+            return
+        if kind == "rl":
+            lab = self.state.lab(self._lab())
+            self._remove_remote_link(lab, int(ident))
+            self.state.save()
             return
         lab = self.state.lab(self._lab())
         self._remove_kvm_link(lab, int(ident))
@@ -1349,6 +1504,13 @@ class LabController:
     # ------------------------------------------------------------- consoles
     def console_command(self, key: str) -> launchers.ConsoleCommand:
         kind, ident = key.split(":", 1)
+        if kind == "peer":
+            meta, p = self._remote(ident)
+            argv = peer.ssh_argv(p, {"action": "frr_console", "name": ident}, tty=True)
+            cmd = launchers.ConsoleCommand(f"{meta.get('label', ident)} (on {p.name})", argv, {})
+            cmd.meta.update(key=f"{self.lab_id or ''}:{key}", kind="peer", node_definition="frr",
+                            lab_title=self.lab_title or "")
+            return cmd
         if kind == "kvm":
             cmd = launchers.kvm_console(ident)
             cmd.meta.update(key=f"{self.lab_id or ''}:{key}", kind="kvm", node_definition="",
@@ -1412,9 +1574,9 @@ for _name in ("open_lab", "new_lab", "import_yaml", "delete_lab", "start_all", "
 del _name
 
 
-def _domiflist_macs(vm: str) -> list[str]:
+def _domiflist_macs(vm: str, inactive: bool = False) -> list[str]:
     try:
-        out = kvm.run(kvm.virsh("domiflist", vm), timeout=10)
+        out = kvm.run(kvm.virsh("domiflist", vm, *(["--inactive"] if inactive else [])), timeout=10)
     except kvm.KvmError:
         return []
     return re.findall(r"([0-9a-f]{2}(?::[0-9a-f]{2}){5})", out)
