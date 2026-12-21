@@ -200,6 +200,18 @@ def proprietary_text(found: list[tuple[str, str]], who: str = "Juniper") -> str:
 
 
 TEMPLATES: dict[str, Template] = {
+    "p2p": Template("p2p", "P2P", [
+        Field("pattern", "Addresses", "choice", "xy.xy",
+              choices=(("xy.xy", "10.12.12.0 - router numbers in the 2nd and 3rd octets (R1-R2)"),
+                       ("0.xy", "10.0.12.0 - router numbers in the 3rd octet"))),
+        Field("first", "First octet", "int", 10, lo=1, hi=223),
+        Field("plen", "Prefix", "choice", "30", choices=(("30", "/30 (.1 and .2)"), ("31", "/31 (.0 and .1)"))),
+        Field("low_first", "The lower-numbered router gets the first address", "bool", True,
+              help="R1-R2: R1 .1, R2 .2. Off: the higher number gets the first address."),
+        Field("desc", "Describe the ports ('to R2')", "bool", True),
+        Field("up", "Bring the ports up (no shutdown)", "bool", True),
+    ], blurb="Numbers every cable between the ticked routers from the router numbers: R1-R2 = 10.12.12.0/30, "
+             "R2-R3 = 10.23.23.0/30. A second cable between the same two routers takes the next /30."),
     "bgp": Template("bgp", "BGP", [
         Field("asn", "AS number", "int", 65000, lo=1, hi=4294967295,
               help="iBGP: every router uses it. eBGP: the first router uses it, the next ones +1, +2, ..."),
@@ -291,7 +303,7 @@ TEMPLATES: dict[str, Template] = {
 }
 
 
-TEMPLATES = {k: TEMPLATES[k] for k in ("bgp", "ospf", "eigrp", "vrrp", "hsrp", "dmvpn", "sla", "static",
+TEMPLATES = {k: TEMPLATES[k] for k in ("p2p", "bgp", "ospf", "eigrp", "vrrp", "hsrp", "dmvpn", "sla", "static",
                                         "acl")}
 
 
@@ -1029,7 +1041,126 @@ def _eigrp(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
                                     [f"AS {asn}: " + ", ".join(_short(i.name) for i in ifs + ([loi] if loi else []))]))
 
 
-_RENDER = {"bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla, "ospf": _ospf, "hsrp": _hsrp,
+# -------------------------------------------------------------------------------------------------- P2P
+
+def router_number(label: str) -> int | None:
+    """R1 -> 1, R12 -> 12, PE-R7 -> 7; no trailing number -> None."""
+    m = re.search(r"(\d+)\s*$", label or "")
+    return int(m.group(1)) if m else None
+
+
+def p2p_subnet(na: int, nb: int, first: int = 10, pattern: str = "xy.xy", plen: int = 30,
+               index: int = 0) -> ipaddress.IPv4Network:
+    """R1-R2 -> 10.12.12.0/30 ('xy.xy') or 10.0.12.0/30 ('0.xy'); ``index`` = the n-th cable between the same
+    two routers (the next /30 or /31 in the same /24).  ValueError when the numbers don't fit an octet."""
+    lo, hi = sorted((na, nb))
+    if lo == hi:
+        raise ValueError(f"both routers are number {lo}")
+    xy = int(f"{lo}{hi}")
+    if xy > 255:
+        raise ValueError(f"R{lo}-R{hi} gives {xy}, more than 255 fits in an octet")
+    size = 2 ** (32 - plen)
+    if index * size >= 256:
+        raise ValueError("too many cables between the same two routers")
+    o2, o3 = (xy, xy) if pattern == "xy.xy" else (0, xy)
+    return ipaddress.IPv4Network(f"{first}.{o2}.{o3}.{index * size}/{plen}")
+
+
+def _p2p(params, sel: list[Router], wires: list[Wire], res: Result) -> None:
+    f = {x.id: x for x in TEMPLATES["p2p"].fields}
+    first = _int(params, f["first"], res.errors)
+    if first is None:
+        return
+    pattern, plen = _choice(params, f["pattern"]), int(_choice(params, f["plen"]))
+    low_first, desc, up = (bool(params.get(k, f[k].default)) for k in ("low_first", "desc", "up"))
+    nums = {r.key: router_number(r.label) for r in sel}
+    nonum = [r.label for r in sel if nums[r.key] is None]
+    if nonum:
+        res.errors.append(f"{', '.join(nonum)}: no number at the end of the name (P2P uses R1, R2, ...)")
+        return
+    cables = _wires_between([r.key for r in sel], wires)
+    if not cables:
+        res.errors.append("no cables between the ticked routers")
+        return
+    by = {r.key: r for r in sel}
+    lines: dict[str, list[str]] = {r.key: [] for r in sel}
+    undo: dict[str, list[str]] = {r.key: [] for r in sel}
+    notes: dict[str, list[str]] = {r.key: [] for r in sel}
+    seen: dict[tuple, int] = {}
+    for w in sorted(cables, key=lambda w: tuple(sorted((nums[w.a], nums[w.b])))):
+        ra, rb = by[w.a], by[w.b]
+        pair = tuple(sorted((nums[w.a], nums[w.b])))
+        idx = seen.get(pair, 0)
+        seen[pair] = idx + 1
+        try:
+            net = p2p_subnet(nums[w.a], nums[w.b], first, pattern, plen, idx)
+        except ValueError as e:
+            res.errors.append(f"{wire_id(w, by)}: {e}")
+            continue
+        hosts = [net.network_address, net.network_address + 1] if plen == 31 else list(net.hosts())[:2]
+        a_low = nums[w.a] < nums[w.b]
+        a_ip = hosts[0] if a_low == low_first else hosts[1]
+        b_ip = hosts[1] if a_ip == hosts[0] else hosts[0]
+        if idx:
+            res.warnings.append(f"{ra.label}-{rb.label}: cable {idx + 1} between them gets {net}")
+        for r, ifname, ip, peer in ((ra, w.a_if, a_ip, rb), (rb, w.b_if, b_ip, ra)):
+            i = r.iface(ifname)
+            name = i.name if i is not None else ifname
+            clash = [n for n in r.nets if n.overlaps(net) and not (i is not None and i.net == n)]
+            if clash:
+                res.errors.append(f"{r.label} {_short(name)}: {net} overlaps {clash[0]} already on {r.label}")
+                continue
+            same = i is not None and i.ip == str(ip) and i.plen == plen
+            old = f"{i.ip}/{i.plen}" if i is not None and i.ip and not same else None
+            if old:
+                res.warnings.append(f"{r.label} {_short(name)} had {old}: it becomes {ip}/{plen}")
+            notes[r.key].append(f"{_short(name)} {ip}/{plen} to {peer.label}" + (" (already set)" if same else ""))
+            if r.vendor == CISCO:
+                sec = f"interface {name}"
+                body = []
+                if desc and not _had(r, f"description to {peer.label}", sec):
+                    body.append(f" description to {peer.label}")
+                if not same:
+                    body.append(f" ip address {ip} {_mask(plen)}")
+                if up:
+                    body.append(" no shutdown")             # a new IOSv port starts shut down
+                if body:
+                    lines[r.key] += [sec] + body
+                    u = []
+                    if desc and not _had(r, f"description to {peer.label}", sec):
+                        old_d = re.search(rf"^{re.escape(sec)}\s*\n(?:[ !].*\n)*?\s*description (.+)$", r.config, re.M)
+                        u.append(f" description {old_d.group(1)}" if old_d else " no description")
+                    if not same:
+                        u.append(f" ip address {i.ip} {_mask(i.plen)}" if old else " no ip address")
+                    if up and _had(r, "shutdown", sec):
+                        u.append(" shutdown")
+                    undo[r.key] += [sec] + u
+            else:
+                phys, unit = _junos_unit(name)
+                base = f"set interfaces {phys} unit {unit} family inet address"
+                if old:
+                    lines[r.key].append(f"delete interfaces {phys} unit {unit} family inet address {old}")
+                if not same:
+                    lines[r.key].append(f"{base} {ip}/{plen}")
+                    undo[r.key].append(f"delete interfaces {phys} unit {unit} family inet address {ip}/{plen}")
+                    if old:
+                        undo[r.key].append(f"{base} {old}")
+                if desc and not _junos_has(r, f'set interfaces {phys} description "to {peer.label}"'):
+                    lines[r.key].append(f'set interfaces {phys} description "to {peer.label}"')
+                    m = re.search(rf"^set interfaces {re.escape(phys)} description (.+)$", r.config, re.M)
+                    undo[r.key].append(f"set interfaces {phys} description {m.group(1)}" if m
+                                       else f"delete interfaces {phys} description")
+                if up and _junos_has(r, f"set interfaces {phys} disable"):
+                    lines[r.key].append(f"delete interfaces {phys} disable")
+                    undo[r.key].append(f"set interfaces {phys} disable")
+    for r in sel:
+        if lines[r.key] or notes[r.key]:
+            res.plans.append(RouterPlan(r.key, r.label, r.vendor, lines[r.key], undo[r.key], notes[r.key]))
+        else:
+            res.warnings.append(f"{r.label}: no cable to another ticked router")
+
+
+_RENDER = {"p2p": _p2p, "bgp": _bgp, "vrrp": _vrrp, "dmvpn": _dmvpn, "sla": _sla, "ospf": _ospf, "hsrp": _hsrp,
            "static": _static, "acl": _acl, "eigrp": _eigrp}
 
 

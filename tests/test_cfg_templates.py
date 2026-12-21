@@ -467,7 +467,7 @@ def test_dialog_new_tabs_router_picker_and_none():
     routers, wires = lab()
     dlg = TemplateDialog(routers, wires, start="static")
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == \
-        ["BGP", "OSPF", "EIGRP", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
+        ["P2P", "BGP", "OSPF", "EIGRP", "VRRP", "HSRP", "DMVPN", "SLA", "Static", "ACL"]
     for i in range(dlg.rlist.count()):
         if dlg.rlist.item(i).data(Qt.UserRole) in ("r1", "r2", "r3"):
             dlg.rlist.item(i).setCheckState(Qt.Checked)
@@ -653,3 +653,63 @@ def test_dialog_refuses_junos_lines_for_cisco_and_controller_refuses_too():
     assert [ok for ok, _t in out] == [False, False, True]
     assert "not sent" in out[0][1] and "EIGRP" in out[1][1]
     assert [a[0] for a in sent] == ["r2"]                           # only the good plan reached a router
+
+
+# ---------------------------------------------------------------------------------------------- P2P
+
+def test_p2p_subnet_from_router_numbers():
+    assert str(T.p2p_subnet(1, 2)) == "10.12.12.0/30" and str(T.p2p_subnet(3, 2)) == "10.23.23.0/30"
+    assert str(T.p2p_subnet(5, 6, first=172, pattern="0.xy")) == "172.0.56.0/30"
+    assert str(T.p2p_subnet(1, 2, plen=31, index=1)) == "10.12.12.2/31"
+    assert str(T.p2p_subnet(1, 2, index=2)) == "10.12.12.8/30"
+    assert str(T.p2p_subnet(2, 25)) == "10.225.225.0/30"
+    for a, b in ((1, 1), (10, 11), (3, 99)):
+        with pytest.raises(ValueError):
+            T.p2p_subnet(a, b)
+    assert [T.router_number(x) for x in ("R1", "R12", "PE-R7", "edge")] == [1, 12, 7, None]
+
+
+def test_p2p_renumbers_cables_cisco_and_juniper():
+    routers, wires = lab()
+    res = render("p2p", {"routers": ["r1", "r2", "r3", "r5", "r6"]}, routers, wires)
+    assert res.ok, res.errors
+    p1, p2, p6 = plan(res, "r1"), plan(res, "r2"), plan(res, "r6")
+    assert p1.lines[:4] == ["interface GigabitEthernet0/0", " description to R2",
+                            " ip address 10.12.12.1 255.255.255.252", " no shutdown"]
+    assert "interface GigabitEthernet0/1" in p1.lines and " ip address 10.13.13.1 255.255.255.252" in p1.lines
+    assert " ip address 10.12.12.2 255.255.255.252" in p2.lines
+    assert p1.undo[:3] == ["interface GigabitEthernet0/0", " no description", " ip address 10.0.12.1 255.255.255.252"]
+    assert p6.lines[:2] == ["delete interfaces ge-0/0/0 unit 0 family inet address 10.0.56.2/30",
+                            "set interfaces ge-0/0/0 unit 0 family inet address 10.56.56.2/30"]
+    assert "set interfaces ge-0/0/0 unit 0 family inet address 10.0.56.2/30" in p6.undo
+    assert any("10.0.12.1/30: it becomes 10.12.12.1/30" in w for w in res.warnings)
+    from labdesk_app.junos_config import check_line
+    assert all(check_line(x) == x for x in p6.lines + p6.undo)
+    assert T.junos_in(p1.lines) == [] and T.proprietary_in(p6.lines) == []
+
+
+def test_p2p_options_and_errors():
+    routers, wires = lab()
+    res = render("p2p", {"routers": ["r1", "r2"], "low_first": False, "plen": "31", "desc": False, "up": False},
+                 routers, wires)
+    p1 = plan(res, "r1")
+    assert p1.lines == ["interface GigabitEthernet0/0", " ip address 10.12.12.1 255.255.255.254"]
+    assert " ip address 10.12.12.0 255.255.255.254" in plan(res, "r2").lines
+    routers[0].label = "Core"
+    assert "no number" in render("p2p", {"routers": ["r1", "r2"]}, routers, wires).errors[0]
+    routers, wires = lab()
+    assert render("p2p", {"routers": ["r2", "r3"]}, routers, wires).errors == ["no cables between the ticked routers"]
+    wires.append(Wire("r1", "GigabitEthernet0/2", "r2", "GigabitEthernet0/2"))
+    res = render("p2p", {"routers": ["r1", "r2"]}, routers, wires)
+    assert " ip address 10.12.12.5 255.255.255.252" in plan(res, "r1").lines      # second cable: next /30
+    routers[0].ifaces.append(Iface("Loopback9", "Lo9", "10.12.12.6", 32))
+    res = render("p2p", {"routers": ["r1", "r2"]}, routers, wires)
+    assert any("overlaps" in e for e in res.errors)
+
+
+def test_p2p_already_numbered_is_left_alone():
+    routers, wires = lab()
+    r1, r2 = routers[0], routers[1]
+    r1.ifaces[0].ip, r2.ifaces[0].ip = "10.12.12.1", "10.12.12.2"
+    res = render("p2p", {"routers": ["r1", "r2"], "desc": False, "up": False}, routers, wires)
+    assert plan(res, "r1").lines == [] and "(already set)" in plan(res, "r1").notes[0]
