@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,7 @@ from .cml_api import (ACTIVE_STATES, CMLClient, CMLError, NodeLockedError, Snaps
                       plug_in_live,
                       short_ifname, unplugged_ports)
 
+APPLY_PARALLEL = 6                  # template Apply: routers configured at the same time (each its own console)
 
 @dataclass
 class NodeView:
@@ -1019,16 +1021,22 @@ class LabController:
         return routers, wires, opened
 
     def apply_template_plans(self, plans: list, comment: str = "LabDesk template",
-                             progress=None) -> list[tuple[bool, str]]:
+                             progress=None, parallel: int | None = None) -> list[tuple[bool, str]]:
         """Type / commit each plan (key, label, vendor, lines) on its router - the user's action (the dialog asked
         first).  Cisco: console 'configure terminal' + write memory; Juniper: one SSH commit (set/delete lines,
-        commit check, rolled back on any error).  One router failing does not stop the others."""
-        out: list[tuple[bool, str]] = []
+        commit check, rolled back on any error).  The routers are done at the same time (``parallel`` at most,
+        default APPLY_PARALLEL): each has its own console / SSH session and the telemetry engine's per-router lock.
+        One router failing does not stop the others.  Results come back in the order of ``plans``."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from . import cfg_templates as CT
+        tell_lock = threading.Lock()
 
         def tell(key, state, text=""):          # the per-router timer window (apply_progress); never fatal
             if progress is not None:
                 try:
-                    progress(key, state, text)
+                    with tell_lock:
+                        progress(key, state, text)
                 except Exception:  # noqa: BLE001
                     pass
         if self.telemetry is None:
@@ -1037,16 +1045,22 @@ class LabController:
                     tell(key, "failed", "telemetry is off")
             return [(False, "telemetry is off: nothing applied")]
         log = self.sent_log()
+        slots: list[tuple[bool, str] | None] = []
+        todo: list[tuple[int, str, str, str, list[str]]] = []
         for key, label, vendor, lines in plans:
             if not lines:
                 continue
-            from . import cfg_templates as CT
             wrong = CT.proprietary_in(lines) if vendor == "juniper" else CT.junos_in(lines)
             if wrong:                       # the other vendor's protocol / syntax: refused before anything is typed
-                out.append((False, f"{label}: not sent - " + (CT.proprietary_text(wrong, label) if vendor == "juniper"
-                                                              else CT.junos_text(wrong, label))))
-                tell(key, "failed", out[-1][1].split(": ", 1)[1])
+                slots.append((False, f"{label}: not sent - " + (CT.proprietary_text(wrong, label)
+                                                                if vendor == "juniper" else CT.junos_text(wrong, label))))
+                tell(key, "failed", slots[-1][1].split(": ", 1)[1])
                 continue
+            todo.append((len(slots), key, label, vendor, lines))
+            slots.append(None)
+
+        def send(job) -> None:
+            idx, key, label, vendor, lines = job
             tell(key, "sending")
             what = comment.removeprefix("LabDesk ")
             log.start(key, what[:1].upper() + what[1:], lines)
@@ -1055,14 +1069,22 @@ class LabController:
                     r = self.telemetry.configure_junos(key, lines, comment=comment)
                 else:
                     r = self.telemetry.configure(key, lines, save=True, enable_secret=cloud.LAB_ENABLE_SECRET)
-                out.append((r.ok, f"{label}: {r.text}"))
+                slots[idx] = (r.ok, f"{label}: {r.text}")
                 tell(key, "done" if r.ok else "failed", r.text)
                 log.finish(key, r.ok, r.text)
             except Exception as e:  # noqa: BLE001
-                out.append((False, f"{label}: {type(e).__name__}: {e}"))
+                slots[idx] = (False, f"{label}: {type(e).__name__}: {e}")
                 tell(key, "failed", f"{type(e).__name__}: {e}")
                 log.finish(key, False, f"{type(e).__name__}: {e}")
-        return out
+
+        n = max(1, min(len(todo), parallel or APPLY_PARALLEL))
+        if n == 1:
+            for job in todo:
+                send(job)
+        else:
+            with ThreadPoolExecutor(max_workers=n, thread_name_prefix="labdesk-apply") as pool:
+                list(pool.map(send, todo))
+        return [x for x in slots if x is not None]
 
     def sent_log(self):
         """The last block LabDesk sent to each router of the open lab (sent_log.py; the config peek shows it)."""

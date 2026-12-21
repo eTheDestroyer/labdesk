@@ -2245,7 +2245,8 @@ class MainWindow(QMainWindow):
             self.poll()
         from ..apply_progress import ApplyProgress
         from .apply_progress_dialog import ApplyProgressDialog
-        prog = ApplyProgress(plans)                     # one row + timer per router, until it reaches it
+        from ..controller import APPLY_PARALLEL
+        prog = ApplyProgress(plans, parallel=APPLY_PARALLEL)   # one row + timer per router, all at once
         self._apply_progress = ApplyProgressDialog(prog, f"Template {title}", self)
         self._apply_progress.show()
         self.runner.submit(self.ctl.apply_template_plans, plans, f"LabDesk template {title} {verb.lower()}",

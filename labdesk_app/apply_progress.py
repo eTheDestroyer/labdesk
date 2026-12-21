@@ -1,7 +1,7 @@
 """Progress of a template Apply / Remove: one row per router with its own timer.
 
-The routers are configured one after another (each one's console / SSH session in turn), so a router further
-down the list waits for the ones before it.  The apply loop (a worker thread) calls :meth:`ApplyProgress.update`;
+The routers are configured at the same time (``parallel`` at once, each on its own console / SSH session); a
+router beyond that many waits for a free slot (``parallel=1``: one after another).  The apply loop (a worker thread) calls :meth:`ApplyProgress.update`;
 the window reads :meth:`ApplyProgress.rows` on a timer.  Estimates start from typical times (IOS: configure +
 write memory + re-read ~50 s; Junos: one commit ~25 s) and switch to the measured average once a router of the
 same vendor has finished.
@@ -43,9 +43,11 @@ class RowView:
 
 
 class ApplyProgress:
-    def __init__(self, plans: list, clock=time.monotonic):
-        """``plans``: [(key, label, vendor, lines)] in the order they are sent (empty plans are skipped)."""
+    def __init__(self, plans: list, clock=time.monotonic, parallel: int = 1):
+        """``plans``: [(key, label, vendor, lines)] in the order they are sent (empty plans are skipped);
+        ``parallel``: how many routers are sent to at once."""
         self._clock = clock
+        self.parallel = max(1, parallel)
         self._lock = threading.Lock()
         self.t0 = clock()
         self.rows = [Row(k, lbl, v, len(lines)) for k, lbl, v, lines in plans if lines]
@@ -75,7 +77,9 @@ class ApplyProgress:
         with self._lock:
             now = self._clock()
             out: list[RowView] = []
-            ahead = 0.0                       # seconds until the routers before this one are finished
+            sending = [max(self.estimate(r.vendor) - (now - (r.started if r.started is not None else now)), 3.0)
+                       for r in self.rows if r.state == SENDING]
+            slots = sorted(sending + [0.0] * max(0, self.parallel - len(sending)))   # when each slot is free
             for r in self.rows:
                 est = self.estimate(r.vendor)
                 if r.state == SENDING:
@@ -83,11 +87,12 @@ class ApplyProgress:
                     left = max(est - el, 3.0)
                     out.append(RowView(r.label, r.state, f"{mmss(el)} (~{mmss(left)} left)",
                                        f"sending {r.lines} line(s)", left))
-                    ahead = left
                 elif r.state == WAITING:
-                    out.append(RowView(r.label, r.state, f"starts in ~{mmss(ahead)}",
+                    ahead = slots.pop(0)                # the first slot to come free
+                    out.append(RowView(r.label, r.state, f"starts in ~{mmss(ahead)}" if ahead >= 1 else "starting…",
                                        f"{r.lines} line(s) queued", ahead + est))
-                    ahead += est
+                    slots.append(ahead + est)
+                    slots.sort()
                 else:
                     took = (r.finished if r.finished is not None else now) - \
                         (r.started if r.started is not None else now)
